@@ -1,4 +1,4 @@
-use piplo_workflows::{Receipt, Recording, Scope, Step, Store, Workflow, fixture};
+use piplo_workflows::{Receipt, Recording, Scope, Step, Store, Workflow, bundled_reports, fixture};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -10,7 +10,7 @@ const NAMES: &[&str] = &["r-dec.txt", "r-oct.txt", "r-nov.txt"];
 
 pub fn demo(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let root = fixture()?;
-    let source = Scope::open(root.path())?;
+    let source = bundled_reports()?;
     let target = Scope::open(&root.path().join("drafts"))?;
     let mut comparison = None;
     let mut prepared = None::<piplo_workflows::Draft>;
@@ -259,6 +259,7 @@ mod tests {
         demo(commands.as_bytes(), &mut output).unwrap();
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("| accuracy | Missing | 98.7 % |"));
+        assert!(out.contains("/fixtures/r-nov.txt"));
         assert!(out.contains("Stopped. No pending write.\nNo fresh draft to approve."));
         assert_eq!(out.matches("Verified ").count(), 1);
         assert_eq!(out.matches("No fresh draft to approve.").count(), 2);

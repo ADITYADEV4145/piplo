@@ -1,7 +1,7 @@
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSArray, NSString, NSURL};
-use piplo_workflows::{Scope, fixture};
+use piplo_workflows::{Scope, bundled_reports};
 use std::{
     io::{self, BufRead, Write},
     path::Path,
@@ -24,8 +24,7 @@ pub(crate) fn run_report_demo(output: &Path) -> u8 {
 }
 
 fn run(output: &Path) -> io::Result<()> {
-    let root = fixture()?;
-    let source = Scope::open(root.path())?;
+    let source = bundled_reports()?;
     let target = Scope::open(output)?;
     println!("Offline · synthetic reports · no network or app activation during writing.");
     println!("Type: Compare the latest two reports and make a summary");

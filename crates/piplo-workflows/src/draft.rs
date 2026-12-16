@@ -341,21 +341,29 @@ impl Draft {
     }
 }
 
+pub fn bundled_reports() -> io::Result<Scope> {
+    Scope::open(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .as_path(),
+    )
+}
+
 pub fn fixture() -> io::Result<tempfile::TempDir> {
     let temp = tempfile::tempdir()?;
     std::fs::create_dir(temp.path().join("drafts"))?;
     for (name, content) in [
         (
             "r-dec.txt",
-            "date: 2026-12-01\nlatency: 0.12 s\naccuracy: 98.7 %\nthroughput: 75 req/s\n",
+            include_bytes!("../fixtures/r-dec.txt").as_slice(),
         ),
         (
             "r-nov.txt",
-            "date: 2026-11-01\nlatency: 135 ms\nthroughput: 70 req/s\n",
+            include_bytes!("../fixtures/r-nov.txt").as_slice(),
         ),
         (
             "r-oct.txt",
-            "date: 2026-10-01\nlatency: 150 ms\naccuracy: 96.0 %\n",
+            include_bytes!("../fixtures/r-oct.txt").as_slice(),
         ),
     ] {
         std::fs::write(temp.path().join(name), content)?;
