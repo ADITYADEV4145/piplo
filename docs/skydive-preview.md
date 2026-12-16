@@ -17,7 +17,7 @@ Alternatively, open **Skydive voice preview…** in Piplo's menu bar, or press *
 5. If Screen Recording was requested, grant it and press **Share display**. Move the mouse to the display you want Piplo to use. Try “Point to Safari’s address bar,” then “Click the address bar.” The first shows an annotation; the second should show a moving Piplo marker with a click ring. Coordinate actions refuse stale frames. Skydive samples at about one frame per second, sends only changes, and requests a new sample after dispatch.
 6. The session ends after five minutes without speech, or earlier if provider connection or local spend limits are reached. Piplo reserves against its existing $0.10 daily cap, conservatively meters transcription, and reconciles replies with reported token usage. This is not a provider-side spending limit.
 
-The panel and stderr report permission and transport failures. Logs prefixed with `Skydive:` do not include the credential, transcript, or audio. Use the offline `--call` mode for scoped desktop commands and `--mic-check 12` to diagnose the local recognizer. When comparing recognition, use direct speech or a second device, not the Mac's own speakers: voice processing is designed to remove acoustic echo.
+The panel shows the `gpt-4o-transcribe` transcript, with no fixed input language. The panel and stderr report permission and transport failures. Logs prefixed with `Skydive:` do not include the credential, transcript, or audio. Use the offline `--call` mode for scoped desktop commands and `--mic-check 12` to diagnose the local recognizer. When comparing recognition, use direct speech or a second device, not the Mac's own speakers: voice processing is designed to remove acoustic echo.
 
 ## Public reference and the implementation gap
 

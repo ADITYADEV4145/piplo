@@ -76,7 +76,7 @@ pub fn configure() -> String {
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
-                    "transcription": {"model": "gpt-4o-mini-transcribe"},
+                    "transcription": {"model": "gpt-4o-transcribe"},
                     "turn_detection": {
                         "type": "server_vad", "create_response": false,
                         "interrupt_response": true
@@ -407,6 +407,9 @@ mod tests {
             24_000
         );
         let vad = &settings["session"]["audio"]["input"]["turn_detection"];
+        let transcription = &settings["session"]["audio"]["input"]["transcription"];
+        assert_eq!(transcription["model"], "gpt-4o-transcribe");
+        assert!(transcription.get("language").is_none());
         assert_eq!(vad["create_response"], false);
         assert_eq!(vad["interrupt_response"], true);
     }

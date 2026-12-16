@@ -41,8 +41,8 @@ use std::{
 };
 
 const FRAME: usize = realtime::AUDIO_FRAME;
-const REPLY_HOLD: u64 = 80_000_000;
-const MIC_HOLD: u64 = 15_000_000;
+const REPLY_HOLD: u64 = 60_000_000;
+const MIC_HOLD: u64 = 30_000_000;
 const GROUND_HOLD: u64 = 12_000_000;
 const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
