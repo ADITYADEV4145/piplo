@@ -2,9 +2,9 @@
 #![deny(unsafe_code)]
 #![deny(clippy::dbg_macro)]
 
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 mod demo;
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 mod metrics;
 
 #[cfg(target_os = "macos")]

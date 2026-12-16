@@ -1,7 +1,7 @@
 use piplo_core::{ActionProposal, Intent, Phase, Reason, SessionId, TargetRef};
 use piplo_fixtures::{DEMO_TITLE, FakeDesktop, Layout, VirtualClock, snapshot};
 use piplo_runtime::{Clock, PlanJob, Runtime};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -190,7 +190,7 @@ fn text_intent(text: &str) -> Option<Intent> {
 }
 
 pub(crate) struct DelayedWorker {
-    close: Option<Sender<()>>,
+    close: Option<SyncSender<()>>,
     replies: Receiver<ActionProposal>,
     task: Option<JoinHandle<()>>,
     started: Instant,
@@ -204,7 +204,7 @@ impl DelayedWorker {
 
     fn with_delay(job: PlanJob, clock_origin_ms: u64, delay: Duration) -> std::io::Result<Self> {
         let (done, replies) = sync_channel(1);
-        let (close, closing) = channel::<()>();
+        let (close, closing) = sync_channel::<()>(0);
         let task = thread::Builder::new()
             .name("piplo-demo-delay".into())
             .spawn(move || {

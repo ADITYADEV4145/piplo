@@ -13,6 +13,18 @@ piplo-runtime = { path = "../piplo-runtime" }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSGraphics", "NSPanel", "NSResponder", "NSRunningApplication", "NSWindow",
+    "std", "NSAccessibility", "NSAccessibilityProtocols", "NSAppearance", "NSApplication",
+    "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
+    "NSGraphics", "NSMenu", "NSMenuItem", "NSPanel", "NSParagraphStyle", "NSResponder",
+    "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
+    "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "libc",
+    "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
+    "NSNotification", "NSRunLoop", "NSString", "NSTimer", "NSUserDefaults", "NSValue",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
+    "std", "CAAnimation", "CADisplayLink", "CALayer", "CAMediaTiming", "CATransaction",
+    "objc2-core-foundation", "objc2-core-graphics",
+] }
