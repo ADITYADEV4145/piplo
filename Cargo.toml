@@ -15,6 +15,7 @@ members = [
     "crates/piplo-runtime",
     "crates/piplo-speech",
     "crates/piplo-workflows",
+    "xtask",
 ]
 resolver = "3"
 

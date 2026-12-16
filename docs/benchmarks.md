@@ -1,5 +1,15 @@
 # Benchmarks
 
+## P08 portable fixture suite v1
+
+Run `cargo run --release --locked -p xtask -- bench`. The [frozen manifest](../benchmarks/p08-held-out-v1.tsv) has 42 scenarios across seven categories, with 30 seeded trials each. The [raw Linux JSONL](../benchmarks/p08-portable-v1-linux.jsonl) includes every timed trial and the seeded interruption totals. The manifest is separate from the product and prior model corpora, but was built alongside this harness, not evaluated by an independent blind reviewer.
+
+The Xeon x86-64 build host (8 logical CPUs, 32 GB reported RAM, Linux 6.8.0-1060-aws, Rust 1.95.0) ran this in one release-mode process, with no explicit warmup. It used synthetic windows, files and transcripts, no weights, no provider, and no external spend. Thermal state and cache conditions were uncontrolled. A separate run in a network namespace recorded zero network syscalls under `strace -f -qq -e trace=%network`.
+
+The suite matched 42/42 scenario oracles and 1,260/1,260 trials: 630 verified results, 270 expected abstentions, 180 corrections superseding the old choice and 180 expected denials. No unexpected failures or timeouts occurred. Oracles check geometry and scope, fixture operation lists and final state, or actual file contents and presence. Corrections use supplied text and the turn controller, not audio recognition. Offline uses the deterministic path, not local-model inference. The 1,000 replays stopped before submit (239), before plan reply (288), before approved dispatch (234), or after dispatch but before readback (239). They admitted zero effects after Stop; Stop does not reverse an already-admitted effect.
+
+Whole-scenario fixture timings and peak RSS (2,304 KiB) do not measure presented frames, native effect latency, physical or spoken Stop, model memory, or idle CPU. The Drive delay is virtual; file timings include setup and filesystem sync. Open-ended tasks and simulated/live transport are separate from this deterministic denominator. See the [P08 release matrix](p08-release-verification.md) for native and provider evidence gaps.
+
 ## Provisional warm p95 goals
 
 Measure on a named Apple Silicon Mac running macOS 14 or later. Record the model, OS, refresh rate, power mode, and idle and load conditions. Use development cases for tuning and a separate held-out set for final measurements. P00 does **not** establish any of these device metrics.
