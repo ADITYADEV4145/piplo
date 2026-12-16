@@ -160,7 +160,11 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
                 .unwrap();
             stop.send_replace(true);
-            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            match socket.read(&mut [0]) {
+                Ok(0) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("expected canceled transport to close the socket; got {other:?}"),
+            }
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
