@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
-use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
+use objc2_avf_audio::{AVSpeechSynthesizer, AVSpeechUtterance};
 use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 use objc2_foundation::{
     NSError, NSHTTPURLResponse, NSMutableURLRequest, NSPoint, NSRect, NSRunLoop,
