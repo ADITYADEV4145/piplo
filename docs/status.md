@@ -1,5 +1,17 @@
 # Phase status
 
+## P02 — Live desktop perception and Guide mode
+
+**Implemented:** a portable `piplo-perception` crate; read-only scoped AX observations off the UI thread; one click-through live outline that follows fresh matches; an isolated native report fixture with reorder, rename, duplicate, secure input, and transient dialog; and optional ScreenCaptureKit region inspection. Ask remains permission-free. Accessibility and Screen Recording are requested independently and on demand. Optional capture requires macOS 14.2+ to explicitly exclude child windows; AX Guide remains available on macOS 14.0+.
+
+**Local gates:** On Linux 6.8.0 x86_64 with Rust 1.94.1, the 20 baseline regressions passed before edits. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (25 tests), `cargo build --workspace --release --locked`, and `git diff --check` passed. Regressions cover mixed fractional scales/negative origins, reorder and rename, duplicate/secure/out-of-scope controls, pending-frame invalidation, crop deduplication, and bounded bytes. Source audit found no AX action, AX mutation, or CGEvent injection call.
+
+**Native build/test evidence:** `MACOSX_DEPLOYMENT_TARGET=14.0 cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings` passed on Linux. The Apple Silicon `macos-15` workflow independently builds, links, and tests the native target; see the phase commit checks for the hosted result.
+
+**Pending real-Mac evidence:** interactive fixture, AX notifications and permission revocation, mixed displays and overlay occlusion, capture isolation with an in-flight window switch, observed zero injected input, elapsed capture/outline measurements, idle CPU, and native queue measurements. The GUI was not visually verified. Follow the [P02 Mac checklist](p02-mac-verification.md); Linux fixture results are not native or live-provider results. The optional pixel path validates crops and deduplicates regions; labels and outline placement come from AX, not OCR.
+
+**Next entry point:** P03 — Verified actions and safe recovery. Keep Guide read-only and preserve scope, fresh observation and explicit approval as distinct from permission to dispatch.
+
 ## P01 — Native companion and interruption
 
 **Implemented:** `cargo run -p piplo-desktop` builds a macOS-only menu-bar companion. The objc2/AppKit pill uses native text and buttons, system text styles, Core Animation transforms, an accessible Demo state, and separate click-through synthetic highlights. It exposes Ask, disabled Guide with an explanation, Stop, Settings, Diagnostics, and Quit. Ask shortcuts are remappable presets with conflict detection; Stop is available in the panel, in the menu, via Escape, and via a global shortcut when registration succeeds. The held-worker diagnostic allows a new command to complete before the obsolete reply returns.

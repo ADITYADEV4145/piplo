@@ -12,7 +12,13 @@ cargo run -p piplo-desktop
 
 Choose **Piplo → Ask…** in the menu bar or press **Control–Shift–Space**. Type `Find the December report` and press Return. The proposal appears with an outline in a separate synthetic desktop window. Choose **Verify** (Command–Return) to approve the mock highlight and verify the fixture result, or **Stop** (Escape) to discard it. The menu's **Settings** submenu shows available Ask shortcuts and the global Stop status; **Diagnostics** can hold a planner reply for 10 seconds.
 
-The companion is a labeled offline demo. It doesn't inspect or change any other app, use the microphone, or request Accessibility or Screen Recording access. See the [P01 verification checklist](docs/p01-mac-verification.md).
+Ask remains a permission-free offline demo. **Guide focused window…** is a separate, read-only mode. Start the controlled report fixture in a second terminal, focus its window, choose Guide, and type `Show me the December report`:
+
+```sh
+cargo run -p piplo-desktop -- --guide-fixture
+```
+
+Grant Accessibility when you first choose Guide, then refocus the fixture and choose Guide again. **Reorder** should move the outline; **Rename** should clear it. Guide does not click or type. Optional **Diagnostics → Inspect outlined region** asks for Screen Recording and samples just the selected window on macOS 14.2 or later; visual capture is not needed to follow accessible labels. See the [P02 verification checklist](docs/p02-mac-verification.md).
 
 ## Try the offline demo
 
