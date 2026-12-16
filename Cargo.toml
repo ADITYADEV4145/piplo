@@ -11,6 +11,7 @@ members = [
     "crates/piplo-perception",
     "crates/piplo-planner",
     "crates/piplo-policy",
+    "crates/piplo-providers",
     "crates/piplo-runtime",
     "crates/piplo-speech",
 ]
