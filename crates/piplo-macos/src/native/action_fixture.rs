@@ -3,7 +3,7 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
-    NSEventType, NSRunningApplication, NSTextField, NSView, NSWindow,
+    NSEventModifierFlags, NSEventType, NSRunningApplication, NSTextField, NSView, NSWindow,
     NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceWillSleepNotification,
 };
@@ -18,7 +18,46 @@ use piplo_actions::{
 use piplo_perception::{Scope, Window};
 use piplo_policy::{Denial, Progress, Session, Staged};
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const REQUEST: &str = "Filter reports to December and open the latest draft";
+const TRIALS: usize = 30;
+
+#[derive(Clone, Copy)]
+enum Step {
+    Start,
+    Cancel,
+    Filter,
+    Open,
+    Check,
+}
+
+struct Script {
+    step: Step,
+    seed: u64,
+    trial: usize,
+    deadline: Instant,
+    stops: Vec<u128>,
+    readbacks: Vec<u128>,
+}
+
+impl Script {
+    fn new() -> Self {
+        Self {
+            step: Step::Start,
+            seed: 8213,
+            trial: 0,
+            deadline: Instant::now() + Duration::from_secs(45),
+            stops: Vec::with_capacity(TRIALS),
+            readbacks: Vec::with_capacity(TRIALS * 2),
+        }
+    }
+
+    fn delay(&mut self) -> f64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        0.03 + ((self.seed >> 32) % 90) as f64 / 1000.
+    }
+}
 
 const ROWS: [(DocumentId, &str, bool, u32); 3] = [
     (DocumentId(11), "December draft · #11", true, 1),
@@ -161,6 +200,10 @@ struct State {
     approve: Retained<NSButton>,
     undo: Retained<NSButton>,
     stop: Retained<NSButton>,
+    script: Option<Script>,
+    script_exit: u8,
+    verified: Option<DocumentId>,
+    dispatched: Option<Instant>,
 }
 
 impl State {
@@ -173,10 +216,8 @@ impl State {
         self.approve.setEnabled(false);
     }
 
-    fn stop(&mut self, started: Instant, reason: &str) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
+    fn stop(&mut self, started: Instant, reason: &str) -> Option<u128> {
+        let session = self.session.as_mut()?;
         let progress = session.cancel();
         let inhibit = started.elapsed().as_nanos();
         self.clear_proposal();
@@ -192,6 +233,7 @@ impl State {
             }
         }
         println!("fixture_stop_to_inhibition_ns={inhibit}");
+        Some(inhibit)
     }
 
     fn begin(&mut self, text: &str) {
@@ -206,6 +248,7 @@ impl State {
         self.clear_proposal();
         self.undo.setEnabled(false);
         self.fixture.scope.generation += 1;
+        self.verified = None;
         let state = self.fixture.read_state();
         let now = Instant::now();
         self.session = Some(Session::new(state.scope, now));
@@ -364,6 +407,9 @@ define_class!(
         #[unsafe(method(poll:))]
         fn poll(&self, _: &NSTimer) { self.observe(); }
 
+        #[unsafe(method(scriptTick:))]
+        fn script_tick(&self, _: &NSTimer) { self.run_script_step(); }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _: Option<&AnyObject>) {
             NSApplication::sharedApplication(self.mtm()).stop(None);
@@ -419,6 +465,7 @@ impl Controller {
             .and_then(|token| session.dispatch(token, &mut state.fixture, Instant::now()))
         {
             Ok(receipt) => {
+                state.dispatched = Some(started);
                 state.message(&format!(
                     "Receipt #{} · {:?} in flight",
                     receipt.serial, receipt.purpose
@@ -458,6 +505,11 @@ impl Controller {
                 stopped,
             } => {
                 state.dismiss_timer();
+                if let Some(at) = state.dispatched.take()
+                    && let Some(script) = state.script.as_mut()
+                {
+                    script.readbacks.push(at.elapsed().as_nanos());
+                }
                 println!(
                     "fixture_verified receipt={} purpose={:?} stopped={stopped}",
                     receipt.serial, receipt.purpose
@@ -470,6 +522,7 @@ impl Controller {
                 match observed {
                     Expected::Filter(Filter::December) => state.next(),
                     Expected::Document(id) => {
+                        state.verified = Some(id);
                         state.message(&format!(
                             "Verified document #{} from the visible fixture state",
                             id.0
@@ -510,6 +563,145 @@ impl Controller {
     }
 }
 
+impl Controller {
+    fn schedule_script(&self, delay: f64) {
+        // SAFETY: The one-shot timer targets this main-thread controller.
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                delay,
+                self,
+                sel!(scriptTick:),
+                None,
+                false,
+            );
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+    }
+
+    fn run_script_step(&self) {
+        let mut state = self.ivars().borrow_mut();
+        let Some(mut script) = state.script.take() else {
+            return;
+        };
+        let mut issue_approval = false;
+        let mut finished = false;
+        let result = if Instant::now() >= script.deadline {
+            Err("script deadline expired")
+        } else if !state.fixture.read_state().focused {
+            Err("fixture lost foreground focus")
+        } else {
+            match script.step {
+                Step::Start => {
+                    state.fixture.reset();
+                    state.fixture.reorder();
+                    state.begin(REQUEST);
+                    script.step = Step::Cancel;
+                    Ok(())
+                }
+                Step::Cancel => {
+                    let before = state.fixture.read_state();
+                    let stop = state.stop(Instant::now(), "Script stopped before dispatch");
+                    let after = state.fixture.read_state();
+                    if let Some(sample) = stop
+                        && state.shown.is_none()
+                        && state.timer.is_none()
+                        && before.revision == after.revision
+                        && after.opened.is_none()
+                        && after.filter == Filter::All
+                    {
+                        script.stops.push(sample);
+                        state.begin(REQUEST);
+                        script.step = Step::Filter;
+                        Ok(())
+                    } else {
+                        Err("pre-dispatch cancellation did not preserve fixture state")
+                    }
+                }
+                Step::Filter
+                    if state
+                        .shown
+                        .is_some_and(|p| p.operation == Operation::SetFilter(Filter::December)) =>
+                {
+                    issue_approval = true;
+                    script.step = Step::Open;
+                    Ok(())
+                }
+                Step::Open | Step::Check if state.timer.is_some() => Ok(()),
+                Step::Open
+                    if state
+                        .shown
+                        .is_some_and(|p| p.operation == Operation::OpenDraft(DocumentId(12))) =>
+                {
+                    issue_approval = true;
+                    script.step = Step::Check;
+                    Ok(())
+                }
+                Step::Check
+                    if state.verified == Some(DocumentId(12))
+                        && state.fixture.read_state().opened == state.verified =>
+                {
+                    script.trial += 1;
+                    finished = script.trial == TRIALS;
+                    script.step = Step::Start;
+                    Ok(())
+                }
+                _ => {
+                    Err("expected staged or independently verified fixture state was not observed")
+                }
+            }
+        };
+        if let Err(reason) = result {
+            eprintln!(
+                "native fixture: {} / {TRIALS} verified; {reason}",
+                script.trial
+            );
+            self.finish_script();
+            return;
+        }
+        if finished {
+            state.script_exit = 0;
+            println!("native fixture: {TRIALS} / {TRIALS} verified, seed=8213");
+            print_percentiles("stop_to_inhibition_ns", &mut script.stops);
+            print_percentiles("dispatch_to_readback_ns", &mut script.readbacks);
+            self.finish_script();
+            return;
+        }
+        let delay = script.delay();
+        state.script = Some(script);
+        drop(state);
+        if issue_approval {
+            self.dispatch();
+        }
+        self.schedule_script(delay);
+    }
+
+    fn finish_script(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        app.stop(None);
+        // A timer is not an AppKit event; wake only this process's event loop to complete stop.
+        if let Some(wake) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined, NSPoint::ZERO, NSEventModifierFlags::empty(),
+            0., 0, None, 0, 0, 0,
+        ) {
+            app.postEvent_atStart(&wake, true);
+        }
+    }
+}
+
+fn print_percentiles(name: &str, samples: &mut [u128]) {
+    if samples.is_empty() {
+        return;
+    }
+    samples.sort_unstable();
+    let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+    println!(
+        "{name} count={} p50={} p95={}",
+        samples.len(),
+        percentile(50),
+        percentile(95)
+    );
+}
+
 fn hits(button: &NSButton, point: NSPoint) -> bool {
     let frame = button.frame();
     button.isEnabled()
@@ -519,7 +711,7 @@ fn hits(button: &NSButton, point: NSPoint) -> bool {
         && point.y < frame.origin.y + frame.size.height
 }
 
-pub(crate) fn run_action_fixture() -> u8 {
+pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
     };
@@ -541,9 +733,7 @@ pub(crate) fn run_action_fixture() -> u8 {
         let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
         window.setContentView(Some(&root));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(18., 290., 540., 26.));
-        field.setPlaceholderString(Some(&ns(
-            "Filter reports to December and open the latest draft",
-        )));
+        field.setPlaceholderString(Some(&ns(REQUEST)));
         root.addSubview(&field);
         let status = label(
             &root,
@@ -598,6 +788,10 @@ pub(crate) fn run_action_fixture() -> u8 {
             approve: approve.clone(),
             undo: undo.clone(),
             stop: stop.clone(),
+            script: scripted.then(Script::new),
+            script_exit: u8::from(scripted),
+            verified: None,
+            dispatched: None,
         };
         // SAFETY: Bind only fixed selectors and retain the target until after the run loop.
         let controller: Retained<Controller> = unsafe {
@@ -641,18 +835,22 @@ pub(crate) fn run_action_fixture() -> u8 {
         window.setInitialFirstResponder(Some(&field));
         window.makeKeyAndOrderFront(None);
         app.activate();
+        if scripted {
+            controller.schedule_script(0.3);
+        }
         app.run();
         unsafe {
             global.removeObserver(&controller);
             workspace.removeObserver(&controller);
         }
-        {
+        let result = {
             let mut state = controller.ivars().borrow_mut();
             state.stop(Instant::now(), "Fixture closed");
             state.dismiss_timer();
-        }
+            state.script_exit
+        };
         window.orderOut(None);
-        0
+        result
     })
 }
 

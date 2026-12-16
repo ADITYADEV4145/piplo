@@ -3,7 +3,17 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args();
     match args.nth(1).as_deref() {
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
-        Some("--action-fixture") => piplo_macos::run_action_fixture().into(),
+        Some("--action-fixture") => {
+            let scripted = match (args.next().as_deref(), args.next()) {
+                (None, None) => false,
+                (Some("--scripted"), None) => true,
+                _ => {
+                    eprintln!("Usage: piplo-desktop --action-fixture [--scripted]");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            piplo_macos::run_action_fixture(scripted).into()
+        }
         _ => piplo_macos::run().into(),
     }
 }
