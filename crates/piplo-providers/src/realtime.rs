@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const AUDIO_FRAME: usize = SAMPLE_RATE as usize / 25;
+pub const MAX_SERVER_MESSAGE: usize = 1024 * 1024;
 pub const IDLE: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
@@ -278,6 +279,10 @@ pub fn cancel_response() -> &'static str {
     r#"{"type":"response.cancel"}"#
 }
 
+pub fn respond_for_turn(turn: u64) -> String {
+    json!({"type":"response.create","event_id":format!("piplo-reply-{turn}")}).to_string()
+}
+
 pub fn truncate(item_id: &str, played_ms: u64) -> String {
     json!({"type": "conversation.item.truncate", "item_id": item_id,
         "content_index": 0, "audio_end_ms": played_ms})
@@ -298,35 +303,63 @@ pub enum Event {
     ReplyAudio(String, Vec<f32>),
     ReplyDelta(String),
     ReplyDone(Option<u64>, bool),
+    ReplyUnsuccessful(Option<u64>, String, ServerError),
+    ServerError(ServerError),
+    Malformed(&'static str),
     Failed,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ServerError {
+    pub event: &'static str,
+    pub kind: String,
+    pub code: String,
+    pub message: String,
+    pub event_id: Option<String>,
+}
+
+impl ServerError {
+    fn from_json(event: &'static str, value: &Value) -> Self {
+        let field = |name| value[name].as_str().unwrap_or("-").to_owned();
+        Self {
+            event,
+            kind: field("type"),
+            code: field("code"),
+            message: field("message"),
+            event_id: value["event_id"].as_str().map(str::to_owned),
+        }
+    }
 }
 
 pub fn event(raw: &str) -> Event {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return Event::Failed;
+        return Event::Malformed("invalid JSON");
     };
     let text = |field: &str| value[field].as_str().map(str::to_owned);
     match value["type"].as_str() {
         Some("session.updated") => Event::Ready,
-        Some("input_audio_buffer.speech_started") => {
-            text("item_id").map_or(Event::Failed, Event::SpeechStarted)
-        }
-        Some("input_audio_buffer.speech_stopped") => {
-            text("item_id").map_or(Event::Failed, Event::SpeechStopped)
-        }
-        Some("input_audio_buffer.committed") => {
-            text("item_id").map_or(Event::Failed, Event::Committed)
-        }
+        Some("input_audio_buffer.speech_started") => text("item_id").map_or(
+            Event::Malformed("speech onset missing item ID"),
+            Event::SpeechStarted,
+        ),
+        Some("input_audio_buffer.speech_stopped") => text("item_id").map_or(
+            Event::Malformed("speech end missing item ID"),
+            Event::SpeechStopped,
+        ),
+        Some("input_audio_buffer.committed") => text("item_id").map_or(
+            Event::Malformed("audio commit missing item ID"),
+            Event::Committed,
+        ),
         Some("conversation.item.input_audio_transcription.delta") => {
             match (text("item_id"), text("delta")) {
                 (Some(id), Some(delta)) => Event::UserDelta(id, delta),
-                _ => Event::Failed,
+                _ => Event::Malformed("incomplete transcription delta"),
             }
         }
         Some("conversation.item.input_audio_transcription.completed") => {
             match (text("item_id"), text("transcript")) {
                 (Some(id), Some(transcript)) => Event::UserDone(id, transcript),
-                _ => Event::Failed,
+                _ => Event::Malformed("incomplete transcription result"),
             }
         }
         Some("response.output_item.done")
@@ -334,7 +367,7 @@ pub fn event(raw: &str) -> Event {
         {
             let item = &value["item"];
             let Some(id) = item["call_id"].as_str().filter(|id| id.len() <= 128) else {
-                return Event::Failed;
+                return Event::Malformed("function call missing a valid call ID");
             };
             let parsed = (item["status"].as_str() == Some("completed"))
                 .then(|| item["name"].as_str())
@@ -346,13 +379,13 @@ pub fn event(raw: &str) -> Event {
         Some("response.created") => Event::ReplyStarted,
         Some("response.output_audio.delta") => {
             let (Some(id), Some(pcm)) = (text("item_id"), text("delta")) else {
-                return Event::Failed;
+                return Event::Malformed("audio delta missing item ID or payload");
             };
             let Ok(bytes) = STANDARD.decode(pcm) else {
-                return Event::Failed;
+                return Event::Malformed("audio delta is not base64");
             };
-            if bytes.len() % 2 != 0 || bytes.len() > 2 * SAMPLE_RATE as usize {
-                return Event::Failed;
+            if bytes.len() % 2 != 0 {
+                return Event::Malformed("audio delta is not aligned to PCM16");
             }
             Event::ReplyAudio(
                 id,
@@ -362,20 +395,33 @@ pub fn event(raw: &str) -> Event {
                     .collect(),
             )
         }
-        Some("response.output_audio_transcript.delta") => {
-            text("delta").map_or(Event::Failed, Event::ReplyDelta)
-        }
+        Some("response.output_audio_transcript.delta") => text("delta").map_or(
+            Event::Malformed("response transcript missing delta"),
+            Event::ReplyDelta,
+        ),
         Some("response.done") => match value["response"]["status"].as_str() {
             Some(status @ ("completed" | "cancelled")) => Event::ReplyDone(
                 usage_cost(&value["response"]["usage"]),
                 status == "cancelled",
             ),
-            _ => Event::Failed,
+            Some(status @ ("incomplete" | "failed")) => Event::ReplyUnsuccessful(
+                usage_cost(&value["response"]["usage"]),
+                status.to_owned(),
+                ServerError::from_json(
+                    "response.done",
+                    &value["response"]["status_details"]["error"],
+                ),
+            ),
+            _ => Event::Malformed("response.done missing a known status"),
         },
-        Some("error") if value["error"]["code"] == "response_cancel_not_active" => Event::Ignore,
-        Some("error" | "conversation.item.input_audio_transcription.failed") | None => {
-            Event::Failed
+        Some("error") => Event::ServerError(ServerError::from_json("error", &value["error"])),
+        Some("conversation.item.input_audio_transcription.failed") => {
+            Event::ServerError(ServerError::from_json(
+                "conversation.item.input_audio_transcription.failed",
+                &value["error"],
+            ))
         }
+        None => Event::Malformed("event type missing"),
         _ => Event::Ignore,
     }
 }
@@ -509,11 +555,37 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cancel_is_idempotent_if_the_response_already_ended() {
+    fn cancel_race_retains_server_diagnostics() {
         assert_eq!(cancel_response(), r#"{"type":"response.cancel"}"#);
         assert_eq!(
             event(r#"{"type":"error","error":{"code":"response_cancel_not_active"}}"#),
-            Event::Ignore,
+            Event::ServerError(ServerError {
+                event: "error",
+                kind: "-".into(),
+                code: "response_cancel_not_active".into(),
+                message: "-".into(),
+                event_id: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn incomplete_reply_and_server_error_do_not_mean_transport_failure() {
+        assert!(matches!(
+            event(r#"{"type":"response.done","response":{"status":"incomplete"}}"#),
+            Event::ReplyUnsuccessful(None, status, _) if status == "incomplete"
+        ));
+        assert_eq!(
+            event(
+                r#"{"type":"error","error":{"type":"invalid_request_error","code":"example","message":"Bad request","event_id":"piplo-reply-7"}}"#
+            ),
+            Event::ServerError(ServerError {
+                event: "error",
+                kind: "invalid_request_error".into(),
+                code: "example".into(),
+                message: "Bad request".into(),
+                event_id: Some("piplo-reply-7".into())
+            })
         );
     }
 
@@ -530,8 +602,15 @@ mod tests {
         );
         assert_eq!(
             event(r#"{"type":"response.output_audio.delta","item_id":"a","delta":"AA=="}"#),
-            Event::Failed
+            Event::Malformed("audio delta is not aligned to PCM16")
         );
+    }
+
+    #[test]
+    fn largest_allowed_screen_item_fits_receive_limit_when_echoed() {
+        let request = screen_image("piplo_screen_1", &vec![0; 256 * 1024]).unwrap();
+        assert!(request.len() > 256 * 1024);
+        assert!(request.len() + 1024 < MAX_SERVER_MESSAGE);
     }
 
     #[test]

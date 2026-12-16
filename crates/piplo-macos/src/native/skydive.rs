@@ -59,12 +59,14 @@ thread_local! {
 }
 
 struct Socket {
+    request: Retained<NSMutableURLRequest>,
     session: Retained<NSURLSession>,
     task: Retained<NSURLSessionWebSocketTask>,
     events: Receiver<Event>,
     incoming: SyncSender<Event>,
     failed: Arc<AtomicBool>,
     sends: Arc<AtomicUsize>,
+    audio_backpressure: bool,
     onsets: Arc<AtomicUsize>,
 }
 
@@ -113,6 +115,10 @@ impl Socket {
         key.fill(0);
         let auth = auth.ok_or("Invalid OpenAI credential.")?;
         request.setValue_forHTTPHeaderField(Some(&auth), &ns_string("Authorization"));
+        Ok(Self::open(request))
+    }
+
+    fn open(request: Retained<NSMutableURLRequest>) -> Self {
         let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
         // SAFETY: This stateless delegate has no thread affinity and uses Foundation's default queue.
         let session = unsafe {
@@ -125,21 +131,23 @@ impl Socket {
             )
         };
         let task = session.webSocketTaskWithRequest(&request);
-        task.setMaximumMessageSize(256 * 1024);
+        task.setMaximumMessageSize(realtime::MAX_SERVER_MESSAGE);
         let (incoming, events) = mpsc::sync_channel(1);
         let socket = Self {
             session,
+            request,
             task,
             incoming,
             events,
             failed: Default::default(),
             sends: Default::default(),
+            audio_backpressure: false,
             onsets: Default::default(),
         };
         socket.task.resume();
         socket.receive();
         socket.send(&realtime::configure());
-        Ok(socket)
+        socket
     }
 
     fn receive(&self) {
@@ -151,10 +159,13 @@ impl Socket {
                 let event = if error.is_null() {
                     unsafe { message.as_ref() }
                         .and_then(NSURLSessionWebSocketMessage::string)
-                        .map_or(Event::Failed, |message| {
-                            realtime::event(&message.to_string())
-                        })
+                        .map_or(
+                            Event::Malformed("expected a text WebSocket message"),
+                            |message| realtime::event(&message.to_string()),
+                        )
                 } else {
+                    // SAFETY: Foundation supplies this error for the duration of the callback.
+                    log_io_error("receive", unsafe { &*error });
                     Event::Failed
                 };
                 if matches!(event, Event::SpeechStarted(_)) {
@@ -168,7 +179,11 @@ impl Socket {
     }
 
     fn send(&self, event: &str) {
-        if self.failed.load(Ordering::Acquire) || self.sends.load(Ordering::Acquire) >= 8 {
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.sends.load(Ordering::Acquire) >= 32 {
+            eprintln!("Skydive: local WebSocket control send backlog exhausted");
             self.failed.store(true, Ordering::Release);
             return;
         }
@@ -181,12 +196,57 @@ impl Socket {
         let sends = self.sends.clone();
         let callback = RcBlock::new(move |error: *mut NSError| {
             if !error.is_null() {
+                // SAFETY: Foundation supplies this error for the duration of the callback.
+                log_io_error("send", unsafe { &*error });
                 failed.store(true, Ordering::Release);
             }
             sends.fetch_sub(1, Ordering::AcqRel);
         });
         // SAFETY: The only block capture is an atomic failure flag.
         unsafe { self.task.sendMessage_completionHandler(&message, &callback) };
+    }
+
+    fn send_audio(&mut self, samples: &[i16]) {
+        if self.sends.load(Ordering::Acquire) < 8 {
+            self.audio_backpressure = false;
+            self.send(&realtime::append(samples));
+        } else if !std::mem::replace(&mut self.audio_backpressure, true) {
+            eprintln!("Skydive: WebSocket send backpressure; dropping microphone frames");
+        }
+    }
+
+    fn redact(&self, value: &str) -> String {
+        self.request
+            .valueForHTTPHeaderField(&ns_string("Authorization"))
+            .and_then(|header| {
+                header
+                    .to_string()
+                    .strip_prefix("Bearer ")
+                    .map(str::to_owned)
+            })
+            .filter(|key| !key.is_empty())
+            .map_or_else(|| value.to_owned(), |key| value.replace(&key, "[REDACTED]"))
+    }
+
+    fn log_server_error(&self, error: &realtime::ServerError) {
+        eprintln!(
+            "Skydive: server {}: type={:?} code={:?} message={:?}",
+            error.event,
+            self.redact(&error.kind),
+            self.redact(&error.code),
+            self.redact(&error.message)
+        );
+    }
+
+    fn log_close(&self) {
+        let reason = self
+            .task
+            .closeReason()
+            .map(|data| self.redact(&String::from_utf8_lossy(&data.to_vec())));
+        eprintln!(
+            "Skydive: WebSocket close code={} reason={reason:?}",
+            self.task.closeCode().0
+        );
     }
 
     fn poll(&self) -> Option<Event> {
@@ -199,13 +259,24 @@ impl Socket {
                 Some(event)
             }
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Event::Failed),
+            Err(TryRecvError::Disconnected) => {
+                eprintln!("Skydive: local WebSocket event channel disconnected");
+                Some(Event::Failed)
+            }
         }
     }
 
     fn at_turn(&self, turn: u64) -> bool {
         self.onsets.load(Ordering::Acquire) as u64 == turn && !self.failed.load(Ordering::Acquire)
     }
+}
+
+fn log_io_error(operation: &str, error: &NSError) {
+    eprintln!(
+        "Skydive: WebSocket {operation} failed domain={} code={}",
+        error.domain(),
+        error.code()
+    );
 }
 
 impl Drop for Socket {
@@ -250,6 +321,7 @@ struct Run {
     resampler: Resampler,
     wave: Waveform,
     replying: bool,
+    reply_turn: u64,
     interrupted: bool,
     playback: Option<(String, Instant, Instant)>,
     jitter: Option<(String, Instant, Vec<f32>)>,
@@ -382,6 +454,7 @@ impl Run {
             resampler: Resampler::at_rate(realtime::SAMPLE_RATE),
             wave: Waveform::default(),
             replying: false,
+            reply_turn: 0,
             interrupted: false,
             playback: None,
             jitter: None,
@@ -420,19 +493,15 @@ impl Run {
         self.audio_tick(panel, now)?;
         if let Some(retry_at) = self.retry_at {
             if now >= retry_at {
-                match Socket::connect() {
-                    Ok(socket) => {
-                        self.socket = socket;
-                        self.turn = 0;
-                        self.retry_at = None;
-                        self.connect_deadline = now + Duration::from_secs(10);
-                    }
-                    Err(_) => self.schedule_reconnect(panel, now),
-                }
+                self.socket = Socket::open(self.socket.request.clone());
+                self.turn = 0;
+                self.retry_at = None;
+                self.connect_deadline = now + Duration::from_secs(10);
             }
             return Ok(());
         }
         if !self.ready && now >= self.connect_deadline {
+            eprintln!("Skydive: timed out waiting for session.updated (10 s)");
             self.schedule_reconnect(panel, now);
             return Ok(());
         }
@@ -444,7 +513,10 @@ impl Run {
             }
         }
         self.screen_tick(panel, now);
-        if let Some(event) = self.socket.poll() {
+        for _ in 0..32 {
+            let Some(event) = self.socket.poll() else {
+                break;
+            };
             match event {
                 Event::Ready => {
                     eprintln!("Skydive: realtime session ready");
@@ -457,7 +529,7 @@ impl Run {
                         ));
                     }
                     for frame in self.connecting_audio.take() {
-                        self.socket.send(&realtime::append(&frame));
+                        self.socket.send_audio(&frame);
                     }
                     panel.status.setStringValue(&ns_string(if self.processed {
                         "MIC ON · Listening · Barge-in available"
@@ -600,7 +672,16 @@ impl Run {
                 Event::ReplyDelta(text) if !self.interrupted => {
                     update(&mut self.reply, &panel.reply, "Piplo", &text);
                 }
-                Event::ReplyDone(cost, cancelled) => {
+                event @ (Event::ReplyDone(..) | Event::ReplyUnsuccessful(..)) => {
+                    let (cost, cancelled) = match event {
+                        Event::ReplyDone(cost, cancelled) => (cost, cancelled),
+                        Event::ReplyUnsuccessful(cost, status, error) => {
+                            eprintln!("Skydive: response ended with status {status}");
+                            self.socket.log_server_error(&error);
+                            (cost, false)
+                        }
+                        _ => unreachable!(),
+                    };
                     self.replying = false;
                     if let Some(budget) = self.reply_budget.take() {
                         let settled = match cost {
@@ -618,6 +699,23 @@ impl Run {
                     }
                     eprintln!("Skydive: response finished");
                 }
+                Event::ServerError(error) => {
+                    self.socket.log_server_error(&error);
+                    if error.event_id.as_deref()
+                        == Some(format!("piplo-reply-{}", self.reply_turn).as_str())
+                    {
+                        self.replying = false;
+                        if let Some(budget) = self.reply_budget.take() {
+                            let _ = budget.release_without_charge();
+                        }
+                        panel.status.setStringValue(&ns_string(
+                            "OpenAI rejected this reply. Try speaking again.",
+                        ));
+                    }
+                }
+                Event::Malformed(reason) => {
+                    eprintln!("Skydive: ignored malformed Realtime event: {reason}")
+                }
                 Event::Failed => {
                     self.schedule_reconnect(panel, now);
                     return Ok(());
@@ -633,6 +731,7 @@ impl Run {
             budget.mark_sent();
             self.reply_budget = Some(budget);
             self.replying = true;
+            self.reply_turn = self.turn;
             self.interrupted = false;
             self.request_queued = false;
             self.request_started = true;
@@ -640,7 +739,7 @@ impl Run {
             self.reply_frame = self.last_frame.as_ref().map(|frame| frame.fingerprint);
             self.reply.clear();
             panel.reply.setStringValue(&ns_string("Piplo: …"));
-            self.socket.send(realtime::respond());
+            self.socket.send(&realtime::respond_for_turn(self.turn));
         }
         if self
             .jitter
@@ -708,6 +807,7 @@ impl Run {
     }
 
     fn schedule_reconnect(&mut self, panel: &ViewState, now: Instant) {
+        self.socket.log_close();
         self.socket.task.cancel();
         self.ready = false;
         self.mic.silence();
@@ -774,7 +874,7 @@ impl Run {
                 self.pcm.push((pcm * 32768.).round() as i16);
                 if self.pcm.len() == FRAME {
                     if self.ready {
-                        self.socket.send(&realtime::append(&self.pcm));
+                        self.socket.send_audio(&self.pcm);
                     } else if self.retry_at.is_none()
                         && let Ok(frame) = self.pcm.as_slice().try_into()
                     {
