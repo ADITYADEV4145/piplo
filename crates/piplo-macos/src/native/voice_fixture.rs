@@ -1,5 +1,6 @@
 use super::cloud_planner::CloudPlanner;
 use super::local_planner::LocalPlanner;
+use super::voice_io::VoiceIo;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
@@ -23,8 +24,8 @@ use piplo_providers::{
     ledger::{Ledger, Unit},
 };
 use piplo_speech::{
-    Call, Moonshine, Outcome, Plan, PlanKind, Reply, Segment, Segmenter, StopDetector, Turn,
-    complete_endpoint,
+    Call, Moonshine, OnsetEffect, Outcome, Plan, PlanKind, Reply, Segment, Segmenter, StopDetector,
+    Turn, complete_endpoint, handle_onset,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -124,8 +125,14 @@ fn decode(path: PathBuf) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
     (jobs, readiness)
 }
 
-fn capture(shared: Arc<CaptureState>, inbox: Decoder, listening: bool, call: bool) {
-    let result = capture_inner(&shared, &inbox, listening, call);
+fn capture(
+    shared: Arc<CaptureState>,
+    inbox: Decoder,
+    listening: bool,
+    call: bool,
+    voice: Option<Drain>,
+) {
+    let result = capture_inner(&shared, &inbox, listening, call, voice);
     if let Err(error) = result {
         shared.signal.store(STOP, Ordering::Release);
         *shared.error.lock().expect("capture error") = Some(error);
@@ -133,16 +140,42 @@ fn capture(shared: Arc<CaptureState>, inbox: Decoder, listening: bool, call: boo
     shared.closed.store(true, Ordering::Release);
 }
 
+enum Mic {
+    Voice(Drain),
+    Plain(Capture),
+}
+
+impl Mic {
+    fn drain(&mut self) -> &mut Drain {
+        match self {
+            Self::Voice(drain) => drain,
+            Self::Plain(capture) => capture.drain(),
+        }
+    }
+
+    fn finish(self) -> Drain {
+        match self {
+            Self::Voice(drain) => drain,
+            Self::Plain(capture) => capture.finish(),
+        }
+    }
+}
+
 fn capture_inner(
     shared: &Arc<CaptureState>,
     inbox: &Decoder,
     listening: bool,
     call: bool,
+    voice: Option<Drain>,
 ) -> Result<(), String> {
     if shared.signal.load(Ordering::Acquire) != LIVE {
         return Ok(());
     }
-    let mut capture = Capture::start()?;
+    let voice_processed = voice.is_some();
+    let mut capture = match voice {
+        Some(drain) => Mic::Voice(drain),
+        None => Mic::Plain(Capture::start()?),
+    };
     let mut resampler = Resampler::default();
     let mut segmenter = Segmenter::default();
     let mut waveform = Waveform::default();
@@ -150,13 +183,13 @@ fn capture_inner(
     let mut gated = false;
     let mut publish = |message: Segment<'_>| match message {
         Segment::Onset => {
-            gated = shared.speaking.load(Ordering::Acquire);
+            gated = !voice_processed && shared.speaking.load(Ordering::Acquire);
             if !gated {
                 shared.onset.fetch_add(1, Ordering::AcqRel);
             }
         }
         Segment::Continued => {
-            gated |= shared.speaking.load(Ordering::Acquire);
+            gated |= !voice_processed && shared.speaking.load(Ordering::Acquire);
             if !gated {
                 shared.onset.fetch_add(1, Ordering::AcqRel);
             }
@@ -174,7 +207,7 @@ fn capture_inner(
                 shared.signal.store(STOP, Ordering::Release);
                 return;
             }
-            if gated || shared.speaking.load(Ordering::Acquire) {
+            if gated || (!voice_processed && shared.speaking.load(Ordering::Acquire)) {
                 return;
             }
             let mut slot = inbox.lock().expect("speech mailbox");
@@ -242,7 +275,7 @@ fn capture_inner(
             last_activity = now;
         }
         if now.duration_since(check) >= Duration::from_millis(200) {
-            if capture.device_changed() {
+            if matches!(&capture, Mic::Plain(capture) if capture.device_changed()) {
                 return Err("Microphone disconnected or format changed; start again".into());
             }
             check = now;
@@ -294,6 +327,7 @@ struct State {
     call_idle: Option<Duration>,
     call: Option<Call<Approval>>,
     speech: Option<Retained<AVSpeechSynthesizer>>,
+    voice_io: Option<VoiceIo>,
     speech_until: Option<Instant>,
     speech_tail: Option<Instant>,
 }
@@ -305,6 +339,18 @@ impl State {
 
     fn speak(&mut self, text: &str) {
         if self.call.is_none() || self.audio_changed() {
+            return;
+        }
+        self.silence();
+        if self.audio_changed() {
+            return;
+        }
+        if let Some(io) = &mut self.voice_io
+            && let Some(speech) = &self.speech
+        {
+            // SAFETY: The synthesizer and its utterance are used on the main thread.
+            let utterance = unsafe { AVSpeechUtterance::speechUtteranceWithString(&ns(text)) };
+            io.speak(speech, &utterance);
             return;
         }
         if let (Some(speech), Some(capture)) = (&self.speech, &self.capture) {
@@ -319,6 +365,9 @@ impl State {
     }
 
     fn silence(&mut self) {
+        if let Some(io) = &mut self.voice_io {
+            io.silence();
+        }
         if let Some(speech) = &self.speech {
             // SAFETY: Accessed on the main thread.
             unsafe { speech.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate) };
@@ -368,6 +417,7 @@ impl State {
         } else {
             self.indicator.setStringValue(&ns("Microphone off"));
         }
+        self.voice_io = None;
         self.turn.stop();
         self.cloud.stop();
         self.cloud_receipt = None;
@@ -418,16 +468,40 @@ impl State {
         let shared = Arc::new(CaptureState::default());
         self.onset = 0;
         self.capture = Some(shared.clone());
-        self.indicator.setStringValue(&ns(if self.call.is_some() {
-            "ON CALL · MIC ON"
+        let call = self.call.is_some();
+        let voice = if call {
+            match VoiceIo::start() {
+                Ok((io, drain)) => {
+                    self.voice_io = Some(io);
+                    Some(drain)
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Call: voice processing unavailable, gating microphone during speech: {error}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.indicator.setStringValue(&ns(if call {
+            self.call_indicator()
         } else if listening {
             "MIC ON · Session listening · End in this window"
         } else {
             "MIC ON · Push to talk"
         }));
         self.message("Listening locally");
-        let call = self.call.is_some();
-        std::thread::spawn(move || capture(shared, decoder, listening, call));
+        std::thread::spawn(move || capture(shared, decoder, listening, call, voice));
+    }
+
+    fn call_indicator(&self) -> &'static str {
+        if self.voice_io.is_some() {
+            "ON CALL · MIC ON · Barge-in"
+        } else {
+            "ON CALL · MIC ON · Barge-in unavailable; wait for replies"
+        }
     }
 
     fn toggle_call(&mut self) {
@@ -579,6 +653,10 @@ impl State {
     }
 
     fn tick(&mut self) {
+        if self.voice_io.as_ref().is_some_and(|io| !io.healthy()) {
+            self.stop();
+            self.message("Voice processing disconnected or changed. Start a new call.");
+        }
         if self
             .call
             .as_ref()
@@ -634,25 +712,11 @@ impl State {
                 );
             }
             let onset = shared.onset.load(Ordering::Acquire);
-            if onset != self.onset && shared.signal.load(Ordering::Acquire) != STOP {
-                self.onset = onset;
-                self.silence();
-                let keep_approval = self
-                    .call
-                    .as_mut()
-                    .is_some_and(|call| call.onset(onset, Instant::now()));
-                self.cloud_receipt = None;
-                self.held = None;
-                if !keep_approval {
-                    self.turn.interrupt();
-                    self.cloud.stop();
-                    if let Some(local) = &mut self.local {
-                        local.stop();
-                    }
-                }
-                if !keep_approval {
-                    self.message("Speech detected; pending dispatch paused.");
-                }
+            if shared.signal.load(Ordering::Acquire) != STOP {
+                handle_onset(self.onset, onset, |effect| match effect {
+                    OnsetEffect::Silence => self.silence(),
+                    OnsetEffect::BeginTurn(id) => self.begin_turn(id),
+                });
             }
             if let Some(error) = shared.error.lock().expect("capture error").take() {
                 self.stop();
@@ -668,7 +732,7 @@ impl State {
                         .map(|x| glyphs[(x * 8.).ceil() as usize])
                         .collect();
                     let mode = if self.call.is_some() {
-                        "ON CALL · MIC ON"
+                        self.call_indicator()
                     } else {
                         "MIC ON"
                     };
@@ -687,6 +751,7 @@ impl State {
                 if let Some((id, at, text)) =
                     shared.committed.lock().expect("committed reply").take()
                     && id == onset
+                    && id == shared.onset.load(Ordering::Acquire)
                     && shared.signal.load(Ordering::Acquire) != STOP
                     && !text.trim().is_empty()
                 {
@@ -698,6 +763,16 @@ impl State {
             if shared.closed.load(Ordering::Acquire) && Arc::strong_count(&shared) == 2 {
                 self.capture = None;
             }
+        }
+        if self.call.is_some() && self.audio_changed() {
+            return;
+        }
+        if !self.audio_changed()
+            && let Some(io) = &mut self.voice_io
+            && let Err(error) = io.pump()
+        {
+            self.silence();
+            self.message(error);
         }
         if let Some(local) = &mut self.local
             && let Some(status) = local.tick(self.scope)
@@ -775,6 +850,24 @@ impl State {
                     at.elapsed().as_nanos()
                 );
             }
+        }
+    }
+
+    fn begin_turn(&mut self, id: u64) {
+        self.onset = id;
+        let keep_approval = self
+            .call
+            .as_mut()
+            .is_some_and(|call| call.onset(id, Instant::now()));
+        self.cloud_receipt = None;
+        self.held = None;
+        if !keep_approval {
+            self.turn.interrupt();
+            self.cloud.stop();
+            if let Some(local) = &mut self.local {
+                local.stop();
+            }
+            self.message("Speech detected; pending dispatch paused.");
         }
     }
 }
@@ -1019,6 +1112,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             call: None,
             // SAFETY: Create, use, and release the synthesizer on the main thread.
             speech: call_idle.map(|_| unsafe { AVSpeechSynthesizer::new() }),
+            voice_io: None,
             speech_until: None,
             speech_tail: None,
         };

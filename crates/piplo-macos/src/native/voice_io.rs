@@ -1,0 +1,257 @@
+use block2::RcBlock;
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2_avf_audio::{
+    AVAudioBuffer, AVAudioCommonFormat, AVAudioEngine, AVAudioFormat, AVAudioInputNode,
+    AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime, AVSpeechSynthesizer, AVSpeechUtterance,
+};
+use piplo_audio::{Drain, RING_FRAMES, channel};
+use std::ptr::{NonNull, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PLAYBACK_RATE: u32 = 24_000;
+const MAX_REPLY_FRAMES: usize = PLAYBACK_RATE as usize * 30;
+
+#[derive(Default)]
+struct ReplyAudio {
+    ready: Vec<f32>,
+    total: usize,
+    rate: u32,
+    phase: u32,
+    failed: bool,
+}
+
+pub(super) struct VoiceIo {
+    engine: Retained<AVAudioEngine>,
+    mic: Retained<AVAudioInputNode>,
+    player: Retained<AVAudioPlayerNode>,
+    format: Retained<AVAudioFormat>,
+    input_failed: Arc<AtomicBool>,
+    reply: Option<Arc<Mutex<ReplyAudio>>>,
+    started: bool,
+}
+
+impl VoiceIo {
+    pub(super) fn start() -> Result<(Self, Drain), String> {
+        let input_failed = Arc::new(AtomicBool::new(false));
+        let (input, drain) = channel(RING_FRAMES);
+        // SAFETY: The graph is owned by one AppKit controller and configured while stopped.
+        unsafe {
+            let engine = AVAudioEngine::new();
+            let mic = engine.inputNode();
+            mic.setVoiceProcessingEnabled_error(true)
+                .map_err(|error| error.localizedDescription().to_string())?;
+            if !mic.isVoiceProcessingEnabled() || !engine.outputNode().isVoiceProcessingEnabled() {
+                return Err("Voice processing was not enabled on both I/O nodes.".into());
+            }
+            let capture = mic.outputFormatForBus(0);
+            let rate = capture.sampleRate() as u32;
+            if !(8_000..=384_000).contains(&rate)
+                || capture.channelCount() == 0
+                || capture.commonFormat() != AVAudioCommonFormat::PCMFormatFloat32
+                || capture.isInterleaved()
+            {
+                return Err("Unsupported voice-processed microphone format.".into());
+            }
+            let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                f64::from(PLAYBACK_RATE),
+                1,
+            )
+            .ok_or("Could not create the speech playback format.")?;
+            let player = AVAudioPlayerNode::new();
+            engine.attachNode(&player);
+            engine.connect_to_format(&player, &engine.mainMixerNode(), Some(&format));
+
+            let failed = Arc::clone(&input_failed);
+            let state = Mutex::new((input, None::<(i64, Instant)>));
+            let tap = RcBlock::new(
+                move |buffer: NonNull<AVAudioPCMBuffer>, time: NonNull<AVAudioTime>| {
+                    let (buffer, time) = (buffer.as_ref(), time.as_ref());
+                    let frames = buffer.frameLength() as usize;
+                    if frames == 0 {
+                        return;
+                    }
+                    let samples = buffer.floatChannelData();
+                    let Ok(mut state) = state.try_lock() else {
+                        failed.store(true, Ordering::Release);
+                        return;
+                    };
+                    if samples.is_null() || buffer.stride() != 1 || !time.isSampleTimeValid() {
+                        failed.store(true, Ordering::Release);
+                        return;
+                    }
+                    let (input, anchor) = &mut *state;
+                    let sample_time = time.sampleTime();
+                    let now = Instant::now();
+                    let (base, first) = *anchor.get_or_insert_with(|| {
+                        let latency = Duration::from_secs_f64(frames as f64 / f64::from(rate));
+                        (sample_time, now.checked_sub(latency).unwrap_or(now))
+                    });
+                    let Some(offset) = sample_time.checked_sub(base).filter(|&offset| offset >= 0)
+                    else {
+                        failed.store(true, Ordering::Release);
+                        return;
+                    };
+                    let at = first + Duration::from_secs_f64(offset as f64 / f64::from(rate));
+                    input.write(
+                        std::slice::from_raw_parts((*samples).as_ptr(), frames),
+                        1,
+                        rate,
+                        at,
+                        |value| value,
+                    );
+                },
+            );
+            mic.installTapOnBus_bufferSize_format_block(
+                0,
+                512,
+                Some(&capture),
+                RcBlock::as_ptr(&tap),
+            );
+            let io = Self {
+                engine,
+                mic,
+                player,
+                format,
+                input_failed,
+                reply: None,
+                started: false,
+            };
+            io.engine
+                .startAndReturnError()
+                .map_err(|error| error.localizedDescription().to_string())?;
+            Ok((io, drain))
+        }
+    }
+
+    pub(super) fn healthy(&self) -> bool {
+        // SAFETY: The caller owns the graph on this thread.
+        !self.input_failed.load(Ordering::Acquire) && unsafe { self.engine.isRunning() }
+    }
+
+    pub(super) fn speak(&mut self, speech: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
+        let reply = Arc::new(Mutex::new(ReplyAudio::default()));
+        self.reply = Some(Arc::clone(&reply));
+        let callback = RcBlock::new(move |buffer: NonNull<AVAudioBuffer>| {
+            // SAFETY: The callback copies samples while AVFoundation owns the buffer.
+            if let Ok(mut reply) = reply.lock()
+                && !reply.failed
+            {
+                reply.failed = !unsafe { reply.copy(buffer.as_ref()) };
+            }
+        });
+        // SAFETY: AVFoundation copies the block; it only retains thread-safe sample storage.
+        unsafe { speech.writeUtterance_toBufferCallback(utterance, RcBlock::as_ptr(&callback)) };
+    }
+
+    pub(super) fn pump(&mut self) -> Result<(), &'static str> {
+        let Some(reply) = &self.reply else {
+            return Ok(());
+        };
+        let samples = {
+            let mut reply = reply.lock().map_err(|_| "Speech buffer unavailable.")?;
+            if reply.failed {
+                return Err("Unsupported or oversized speech playback buffer.");
+            }
+            std::mem::take(&mut reply.ready)
+        };
+        if samples.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: The player and buffer are used on the graph owner thread, with matching formats.
+        unsafe {
+            let frames = samples.len() as u32;
+            let buffer = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(
+                AVAudioPCMBuffer::alloc(),
+                &self.format,
+                frames,
+            )
+            .ok_or("Could not allocate a speech playback buffer.")?;
+            buffer.setFrameLength(frames);
+            std::ptr::copy_nonoverlapping(
+                samples.as_ptr(),
+                (*buffer.floatChannelData()).as_ptr(),
+                samples.len(),
+            );
+            self.player
+                .scheduleBuffer_completionHandler(&buffer, null_mut());
+            if !self.started {
+                self.player.play();
+                self.started = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn silence(&mut self) {
+        self.reply = None;
+        if self.started {
+            // SAFETY: Stopping the player on its owning thread also unschedules pending buffers.
+            unsafe { self.player.stop() };
+            self.started = false;
+        }
+    }
+}
+
+impl Drop for VoiceIo {
+    fn drop(&mut self) {
+        self.silence();
+        // SAFETY: The graph is owned here and the tap was installed by start.
+        unsafe {
+            self.engine.stop();
+            self.mic.removeTapOnBus(0);
+        }
+    }
+}
+
+impl ReplyAudio {
+    unsafe fn copy(&mut self, buffer: &AVAudioBuffer) -> bool {
+        let Some(buffer) = buffer.downcast_ref::<AVAudioPCMBuffer>() else {
+            return false;
+        };
+        // SAFETY: The callback owns access to the PCM storage during the copy.
+        unsafe {
+            let frames = buffer.frameLength() as usize;
+            if frames == 0 {
+                return true;
+            }
+            let rate = buffer.format().sampleRate() as u32;
+            if !(8_000..=384_000).contains(&rate)
+                || (self.rate != 0 && self.rate != rate)
+                || frames > MAX_REPLY_FRAMES
+            {
+                return false;
+            }
+            self.rate = rate;
+            let stride = buffer.stride();
+            let float = buffer.floatChannelData();
+            let int = buffer.int16ChannelData();
+            if stride == 0 || (float.is_null() && int.is_null()) {
+                return false;
+            }
+            for frame in 0..frames {
+                self.phase += PLAYBACK_RATE;
+                if self.phase >= rate {
+                    let index = frame * stride;
+                    let value = if float.is_null() {
+                        f32::from(*(*int).as_ptr().add(index)) / 32768.
+                    } else {
+                        *(*float).as_ptr().add(index)
+                    };
+                    while self.phase >= rate {
+                        if self.total == MAX_REPLY_FRAMES {
+                            return false;
+                        }
+                        self.ready.push(value);
+                        self.total += 1;
+                        self.phase -= rate;
+                    }
+                }
+            }
+        }
+        true
+    }
+}

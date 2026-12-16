@@ -14,6 +14,7 @@ mod report_demo;
 mod report_status;
 mod shortcuts;
 mod voice_fixture;
+mod voice_io;
 
 use crate::demo::{DelayedWorker, Demo};
 use crate::metrics::Metrics;

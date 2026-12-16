@@ -24,7 +24,11 @@ piplo-workflows = { path = "../piplo-workflows" }
 block2 = "=0.6.2"
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "block2"] }
 objc2 = "=0.6.5"
-objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "AVSpeechSynthesis"] }
+objc2-avf-audio = { version = "=0.3.2", default-features = false, features = [
+    "std", "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioIONode",
+    "AVAudioMixerNode", "AVAudioNode", "AVAudioPlayerNode", "AVAudioTime", "AVAudioTypes",
+    "AVSpeechSynthesis", "block2",
+] }
 objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-application-services = { version = "=0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc", "objc2-core-graphics"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
