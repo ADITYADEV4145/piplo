@@ -1,5 +1,7 @@
 use super::{
+    ax,
     desktop_call::{self, Action, Dispatched, Pending, Resolved},
+    skydive_screen::{Point, Screen},
     voice_io::VoiceIo,
 };
 use crate::desktop_intent::{self, Intent};
@@ -37,8 +39,8 @@ use std::{
 };
 
 const FRAME: usize = realtime::SAMPLE_RATE as usize / 25;
-const REPLY_HOLD: u64 = 85_000_000;
-const MIC_HOLD: u64 = 5_000_000;
+const REPLY_HOLD: u64 = 80_000_000;
+const MIC_HOLD: u64 = 15_000_000;
 const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
 const DISCLOSURE: &str = "Start streams audio to OpenAI. Stop anytime. Idle timeout: 5 minutes.";
@@ -54,6 +56,7 @@ struct Socket {
     incoming: SyncSender<Event>,
     failed: Arc<AtomicBool>,
     sends: Arc<AtomicUsize>,
+    onsets: Arc<AtomicUsize>,
 }
 
 define_class!(
@@ -115,6 +118,7 @@ impl Socket {
             events,
             failed: Default::default(),
             sends: Default::default(),
+            onsets: Default::default(),
         };
         socket.task.resume();
         socket.receive();
@@ -124,6 +128,7 @@ impl Socket {
 
     fn receive(&self) {
         let incoming = self.incoming.clone();
+        let onsets = self.onsets.clone();
         let callback = RcBlock::new(
             move |message: *mut NSURLSessionWebSocketMessage, error: *mut NSError| {
                 // SAFETY: Foundation keeps the callback message alive for this invocation.
@@ -136,6 +141,9 @@ impl Socket {
                 } else {
                     Event::Failed
                 };
+                if matches!(event, Event::SpeechStarted(_)) {
+                    onsets.fetch_add(1, Ordering::AcqRel);
+                }
                 let _ = incoming.try_send(event);
             },
         );
@@ -178,6 +186,10 @@ impl Socket {
             Err(TryRecvError::Disconnected) => Some(Event::Failed),
         }
     }
+
+    fn at_turn(&self, turn: u64) -> bool {
+        self.onsets.load(Ordering::Acquire) as u64 == turn && !self.failed.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Socket {
@@ -198,6 +210,11 @@ struct Run {
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Action>>,
     readback: Option<Pending>,
+    screen: Option<Screen>,
+    last_frame: Option<(u64, String, Instant)>,
+    reply_frame: Option<u64>,
+    frame_id: u64,
+    point: Option<Point>,
     turn: u64,
     item: String,
     handled: bool,
@@ -288,6 +305,11 @@ impl Run {
             reply_budget: None,
             approval: None,
             readback: None,
+            screen: None,
+            last_frame: None,
+            reply_frame: None,
+            frame_id: 0,
+            point: None,
             turn: 0,
             item: String::new(),
             handled: false,
@@ -317,6 +339,10 @@ impl Run {
         if !self.mic.healthy() || self.drain.overflowed() != 0 {
             return Err("Microphone disconnected or audio overflowed. Microphone off.");
         }
+        if self.point.as_ref().is_some_and(|point| now >= point.until) {
+            self.point = None;
+        }
+        self.screen_tick(panel, now);
         if let Some(event) = self.socket.poll() {
             match event {
                 Event::Ready => {
@@ -335,6 +361,7 @@ impl Run {
                     self.turn = self.turn.wrapping_add(1);
                     self.item = id;
                     self.readback = None;
+                    self.point = None;
                     if self
                         .approval
                         .as_ref()
@@ -364,6 +391,7 @@ impl Run {
                     self.replying = true;
                     self.interrupted = false;
                     self.handled = false;
+                    self.reply_frame = self.last_frame.as_ref().map(|(hash, _, _)| *hash);
                     self.reply.clear();
                     panel.reply.setStringValue(&ns_string("Piplo: …"));
                     self.socket.send(realtime::respond());
@@ -380,7 +408,7 @@ impl Run {
                     if let Some(approval) = self.approval.take() {
                         if let Some(action) = approval.approve(self.turn, now, &text) {
                             eprintln!("Skydive: dispatching approved desktop action");
-                            match action.dispatch(|| true) {
+                            match action.dispatch(|| self.socket.at_turn(self.turn)) {
                                 Ok(Dispatched::AwaitingReadback(readback)) => {
                                     self.readback = Some(readback);
                                     panel
@@ -390,6 +418,9 @@ impl Run {
                                 Ok(Dispatched::Verified(status)) | Err(status) => {
                                     panel.status.setStringValue(&ns_string(status));
                                 }
+                            }
+                            if let Some(screen) = &mut self.screen {
+                                screen.refresh();
                             }
                         } else {
                             panel
@@ -438,6 +469,9 @@ impl Run {
         if let Some(status) = self.readback.as_ref().and_then(Pending::result) {
             panel.status.setStringValue(&ns_string(status));
             self.readback = None;
+            if let Some(screen) = &mut self.screen {
+                screen.refresh();
+            }
         }
         if !self.replying
             && self
@@ -491,8 +525,32 @@ impl Run {
                 Some(Intent::Browse(url)) => Intent::Browse(url),
                 _ => return "Rejected: only valid HTTPS websites are allowed.",
             },
-            Some(Tool::TypeText(text)) => Intent::Type(text),
-            Some(Tool::Point { .. }) => return "No fresh screen frame is available.",
+            Some(Tool::TypeText(text)) => {
+                if !ax::trusted(true) {
+                    panel.status.setStringValue(&ns_string(
+                        "Enable Piplo or Terminal in Privacy & Security → Accessibility, then retry typing.",
+                    ));
+                    return "Accessibility permission is required for TextEdit insertion.";
+                }
+                Intent::Type(text)
+            }
+            Some(Tool::Point { x, y, label }) => {
+                if !self.last_frame.as_ref().is_some_and(|(hash, _, captured)| {
+                    self.reply_frame == Some(*hash)
+                        && now.duration_since(*captured) < Duration::from_secs(3)
+                }) {
+                    return "No fresh matching screen frame. Ask the user to try again.";
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return "Overlay unavailable.";
+                };
+                self.point = Point::show(mtm, x, y, &label, now);
+                return if self.point.is_some() {
+                    "Displayed pointing annotation. No click."
+                } else {
+                    "Overlay unavailable."
+                };
+            }
             None => return "Rejected: tool or arguments are not allowed.",
         };
         match desktop_call::resolve(intent) {
@@ -511,6 +569,54 @@ impl Run {
             }
         }
     }
+
+    fn stop_screen(&mut self, panel: &ViewState) {
+        self.screen = None;
+        self.point = None;
+        if let Some((_, id, _)) = self.last_frame.take() {
+            self.socket.send(&realtime::delete_item(&id));
+        }
+        panel.share.setTitle(&ns_string("Share main display"));
+        panel.screen_status.setStringValue(&ns_string("Screen off"));
+    }
+
+    fn screen_tick(&mut self, panel: &ViewState, now: Instant) {
+        if !self.ready {
+            return;
+        }
+        let Some(result) = self.screen.as_mut().and_then(|screen| screen.poll(now)) else {
+            return;
+        };
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.stop_screen(panel);
+                panel.screen_status.setStringValue(&ns_string(error));
+                eprintln!("Skydive: {error}");
+                return;
+            }
+        };
+        if let Some((hash, _, stamp)) = &mut self.last_frame
+            && *hash == frame.fingerprint
+        {
+            *stamp = now;
+            return;
+        }
+        self.frame_id += 1;
+        let id = format!("piplo_screen_{}", self.frame_id);
+        if let Some(wire) = realtime::screen_image(&id, &frame.jpeg) {
+            self.point = None;
+            if let Some((_, old, _)) = self.last_frame.replace((frame.fingerprint, id, now)) {
+                self.socket.send(&realtime::delete_item(&old));
+            }
+            self.socket.send(&wire);
+        } else {
+            self.stop_screen(panel);
+            panel
+                .screen_status
+                .setStringValue(&ns_string("Screen frame exceeded the upload limit."));
+        }
+    }
 }
 
 fn update(buffer: &mut String, label: &NSTextField, prefix: &str, chunk: &str) {
@@ -527,6 +633,8 @@ struct ViewState {
     user: Retained<NSTextField>,
     reply: Retained<NSTextField>,
     wave: Retained<NSTextField>,
+    share: Retained<NSButton>,
+    screen_status: Retained<NSTextField>,
     run: Option<Run>,
 }
 
@@ -534,6 +642,8 @@ impl ViewState {
     fn end(&mut self, status: &str) {
         self.run = None;
         self.wave.setStringValue(&ns_string(""));
+        self.share.setTitle(&ns_string("Share main display"));
+        self.screen_status.setStringValue(&ns_string("Screen off"));
         self.status.setStringValue(&ns_string(status));
         eprintln!("Skydive: {status}");
     }
@@ -587,6 +697,32 @@ define_class!(
         #[unsafe(method(stop:))]
         fn stop_panel(&self, _: &AnyObject) { stop(); }
 
+        #[unsafe(method(shareDisplay:))]
+        fn share_display(&self, _: &AnyObject) {
+            let mut state = self.ivars().borrow_mut();
+            let Some(mut run) = state.run.take() else {
+                state.screen_status.setStringValue(&ns_string("Start the mic session before sharing."));
+                return;
+            };
+            if run.screen.is_some() {
+                run.stop_screen(&state);
+            } else {
+                match Screen::start() {
+                    Ok(screen) => {
+                        run.screen = Some(screen);
+                        state.share.setTitle(&ns_string("Stop screen sharing"));
+                        state.screen_status.setStringValue(&ns_string("SCREEN ON · Main display sent to OpenAI"));
+                        eprintln!("Skydive: main display sharing enabled");
+                    }
+                    Err(error) => {
+                        state.screen_status.setStringValue(&ns_string(error));
+                        eprintln!("Skydive: {error}");
+                    }
+                }
+            }
+            state.run = Some(run);
+        }
+
         #[unsafe(method(tick:))]
         fn tick(&self, _: &NSTimer) {
             let mut state = self.ivars().borrow_mut();
@@ -623,7 +759,7 @@ pub(super) fn show(mtm: MainThreadMarker) {
 }
 
 fn build(mtm: MainThreadMarker) -> Retained<Panel> {
-    let frame = rect(0., 0., 490., 252.);
+    let frame = rect(0., 0., 490., 293.);
     // SAFETY: Initialize AppKit controls on their owning main thread.
     unsafe {
         let window: Retained<VoicePanel> = msg_send![super(VoicePanel::alloc(mtm).set_ivars(())),
@@ -641,19 +777,30 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
             root.addSubview(&view);
             view
         };
-        label(DISCLOSURE, 218., 28.);
+        label(DISCLOSURE, 253., 28.);
+        let share = NSButton::initWithFrame(NSButton::alloc(mtm), rect(278., 12., 194., 32.));
+        share.setTitle(&ns_string("Share main display"));
+        root.addSubview(&share);
         let state = ViewState {
             window,
             status: label(READY, 184., 36.),
             wave: label("", 155., 26.),
             user: label("", 104., 48.),
             reply: label("", 54., 48.),
+            share: share.clone(),
+            screen_status: label(
+                "Screen off · Share main display sends visible content to OpenAI.",
+                215.,
+                34.,
+            ),
             run: None,
         };
         let panel: Retained<Panel> = msg_send![
             super(Panel::alloc(mtm).set_ivars(RefCell::new(state))),
             init
         ];
+        share.setTarget(Some(&panel));
+        share.setAction(Some(sel!(shareDisplay:)));
         for (title, x, action) in [
             ("Start mic", 14., sel!(start:)),
             ("Stop (Esc)", 146., sel!(stop:)),

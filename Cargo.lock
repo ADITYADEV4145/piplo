@@ -5197,6 +5197,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "image",
  "objc2",
  "objc2-app-kit",
  "objc2-application-services",

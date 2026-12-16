@@ -107,6 +107,21 @@ pub fn tool_result(id: &str, status: &str) -> String {
     .to_string()
 }
 
+pub fn screen_image(id: &str, jpeg: &[u8]) -> Option<String> {
+    if jpeg.is_empty() || jpeg.len() > 256 * 1024 {
+        return None;
+    }
+    Some(json!({"type":"conversation.item.create", "item":{
+        "id":id, "type":"message", "role":"user", "content":[{
+            "type":"input_image", "image_url":format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg))
+        }]
+    }}).to_string())
+}
+
+pub fn delete_item(id: &str) -> String {
+    json!({"type":"conversation.item.delete", "item_id":id}).to_string()
+}
+
 pub struct Approval<T> {
     expected: u64,
     expires: Instant,
@@ -200,8 +215,9 @@ pub fn event(raw: &str) -> Event {
             let Some(id) = item["call_id"].as_str().filter(|id| id.len() <= 128) else {
                 return Event::Failed;
             };
-            let parsed = item["name"]
-                .as_str()
+            let parsed = (item["status"].as_str() == Some("completed"))
+                .then(|| item["name"].as_str())
+                .flatten()
                 .zip(item["arguments"].as_str())
                 .and_then(|(name, args)| tool(name, args));
             Event::ToolCall(id.to_owned(), parsed)
@@ -362,6 +378,34 @@ mod tests {
         ] {
             assert_eq!(tool(name, r#"{"name":"Safari"}"#), None);
         }
+        assert_eq!(
+            event(
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"completed","call_id":"1","name":"open_app","arguments":"{\"name\":\"Safari\"}"}}"#
+            ),
+            Event::ToolCall("1".into(), Some(Tool::OpenApp("Safari".into())))
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","call_id":"1","name":"open_app","arguments":"{\"name\":\"Safari\"}"}}"#
+            ),
+            Event::ToolCall("1".into(), None)
+        );
+    }
+
+    #[test]
+    fn realtime_image_is_bounded_and_is_a_replaceable_conversation_item() {
+        assert!(screen_image("frame_1", &[]).is_none());
+        assert!(screen_image("frame_1", &vec![0; 256 * 1024 + 1]).is_none());
+        let item: Value =
+            serde_json::from_str(&screen_image("frame_1", &[255, 216]).unwrap()).unwrap();
+        assert_eq!(item["item"]["id"], "frame_1");
+        assert_eq!(item["item"]["content"][0]["type"], "input_image");
+        assert_eq!(
+            item["item"]["content"][0]["image_url"],
+            "data:image/jpeg;base64,/9g="
+        );
+        let delete: Value = serde_json::from_str(&delete_item("frame_1")).unwrap();
+        assert_eq!(delete["item_id"], "frame_1");
     }
 
     #[test]
