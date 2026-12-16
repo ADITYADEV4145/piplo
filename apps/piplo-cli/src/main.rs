@@ -1,1 +1,36 @@
-fn main() {}
+mod demo;
+
+use piplo_fixtures::{benchmark, replay};
+use std::env;
+use std::fs::File;
+use std::io::{self, BufReader, Write};
+use std::process::ExitCode;
+
+const USAGE: &str = "Usage: piplo-cli <demo | replay <fixture.jsonl> | bench>";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("piplo-cli: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    let mut output = io::stdout().lock();
+    match arguments.as_slice() {
+        [command] if command == "demo" => demo::run(io::stdin().lock(), &mut output),
+        [command, path] if command == "replay" => {
+            replay::run(BufReader::new(File::open(path)?), &mut output)
+        }
+        [command] if command == "bench" => {
+            serde_json::to_writer(&mut output, &benchmark::run()?)?;
+            writeln!(output)
+        }
+        [command] if command == "--help" || command == "-h" => writeln!(output, "{USAGE}"),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+    }
+}
