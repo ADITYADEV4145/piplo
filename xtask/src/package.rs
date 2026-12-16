@@ -84,8 +84,8 @@ pub(crate) fn run(destination: &Path) -> io::Result<()> {
     let binary = root.join("target/release/piplo-desktop");
     checked(
         Command::new("/usr/bin/lipo")
-            .args(["-verify_arch", "arm64"])
-            .arg(&binary),
+            .arg(&binary)
+            .args(["-verify_arch", "arm64"]),
     )?;
     fs::create_dir(destination)?;
     let contents = destination.join("Piplo.app/Contents");
