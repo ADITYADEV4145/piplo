@@ -1,0 +1,363 @@
+use crate::report::{Comparison, Report};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, linkat, openat, unlinkat};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+const LIMIT: u64 = 32 * 1024;
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub struct Scope {
+    directory: File,
+    path: PathBuf,
+}
+
+fn leaf(name: &str) -> io::Result<&str> {
+    let mut parts = Path::new(name).components();
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a simple file name",
+        ));
+    }
+    Ok(name)
+}
+
+impl Scope {
+    fn identity(&self) -> io::Result<(u64, u64)> {
+        let opened = self.directory.metadata()?;
+        let current = std::fs::symlink_metadata(&self.path)?;
+        let identity = (opened.dev(), opened.ino());
+        if !current.is_dir() || (current.dev(), current.ino()) != identity {
+            return Err(io::Error::other("approved directory moved or changed"));
+        }
+        Ok(identity)
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            directory: fd.into(),
+            path,
+        })
+    }
+
+    fn read(&self, name: &str) -> io::Result<String> {
+        self.identity()?;
+        let fd = openat(
+            &self.directory,
+            leaf(name)?,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds the report limit",
+            ));
+        }
+        Ok(text)
+    }
+
+    pub fn compare(&self, names: &[&str]) -> io::Result<Comparison> {
+        if !(2..=24).contains(&names.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "choose 2–24 report files",
+            ));
+        }
+        let mut reports = Vec::new();
+        for &name in names {
+            reports.push(Report::parse(name.into(), &self.read(name)?)?);
+        }
+        Comparison::latest(reports)
+    }
+
+    pub fn prepare(&self, source: &Scope, comparison: Comparison) -> io::Result<Draft> {
+        let source_id = source.identity()?;
+        let output_id = self.identity()?;
+        let body = comparison.render_with_sources(&source.path);
+        let previous = match self.read("summary.md") {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let first = if previous.is_some() { 2 } else { 1 };
+        for revision in first..=128 {
+            let name = if revision == 1 {
+                "summary.md".into()
+            } else {
+                format!("summary-r{revision}.md")
+            };
+            match rustix::fs::statat(&self.directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => continue,
+                Err(rustix::io::Errno::NOENT) => {
+                    return Ok(Draft {
+                        name,
+                        comparison,
+                        body,
+                        previous,
+                        source_id,
+                        output_id,
+                        used: false,
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::other("no free draft revision"))
+    }
+}
+
+pub struct Draft {
+    name: String,
+    comparison: Comparison,
+    body: String,
+    previous: Option<String>,
+    source_id: (u64, u64),
+    output_id: (u64, u64),
+    used: bool,
+}
+
+#[derive(Debug)]
+pub struct Receipt {
+    pub path: PathBuf,
+    pub bytes: usize,
+}
+
+impl Draft {
+    pub fn destination(&self, output: &Scope) -> PathBuf {
+        output.path.join(&self.name)
+    }
+    pub fn content(&self) -> &str {
+        &self.body
+    }
+    pub fn diff(&self) -> String {
+        let old = self
+            .previous
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(|line| format!("- {line}\n"));
+        let new = self.body.lines().map(|line| format!("+ {line}\n"));
+        old.chain(new).collect()
+    }
+
+    pub fn publish(
+        &mut self,
+        source: &Scope,
+        output: &Scope,
+        stopped: &AtomicBool,
+    ) -> io::Result<Receipt> {
+        let check = || {
+            if stopped.load(Ordering::Acquire) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stopped before writing",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        if std::mem::replace(&mut self.used, true) {
+            return Err(io::Error::other("draft approval already used"));
+        }
+        if source.identity()? != self.source_id || output.identity()? != self.output_id {
+            return Err(io::Error::other("approved source or output scope changed"));
+        }
+        for expected in [&self.comparison.previous, &self.comparison.latest] {
+            let fresh = Report::parse(expected.source.clone(), &source.read(&expected.source)?)?;
+            if &fresh != expected {
+                return Err(io::Error::other("report changed; prepare a fresh draft"));
+            }
+        }
+        rustix::fs::flock(&output.directory, FlockOperation::NonBlockingLockExclusive)?;
+        let result = (|| {
+            check()?;
+            let stage = format!(
+                ".piplo-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let fd = openat(
+                &output.directory,
+                stage.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let mut file = File::from(fd);
+            let result = (|| {
+                file.write_all(self.body.as_bytes())?;
+                file.sync_all()?;
+                check()?;
+                output.identity()?;
+                linkat(
+                    &output.directory,
+                    stage.as_str(),
+                    &output.directory,
+                    self.name.as_str(),
+                    AtFlags::empty(),
+                )?;
+                if output.read(&self.name)? != self.body {
+                    return Err(io::Error::other("draft readback differed"));
+                }
+                Ok(Receipt {
+                    path: self.destination(output),
+                    bytes: self.body.len(),
+                })
+            })();
+            let _ = unlinkat(&output.directory, stage.as_str(), AtFlags::empty());
+            result
+        })();
+        let _ = rustix::fs::flock(&output.directory, FlockOperation::Unlock);
+        result
+    }
+}
+
+pub fn fixture() -> io::Result<tempfile::TempDir> {
+    let temp = tempfile::tempdir()?;
+    std::fs::create_dir(temp.path().join("drafts"))?;
+    for (name, content) in [
+        (
+            "r-dec.txt",
+            "date: 2026-12-01\nlatency: 0.12 s\naccuracy: 98.7 %\nthroughput: 75 req/s\n",
+        ),
+        (
+            "r-nov.txt",
+            "date: 2026-11-01\nlatency: 135 ms\nthroughput: 70 req/s\n",
+        ),
+        (
+            "r-oct.txt",
+            "date: 2026-10-01\nlatency: 150 ms\naccuracy: 96.0 %\n",
+        ),
+    ] {
+        std::fs::write(temp.path().join(name), content)?;
+    }
+    Ok(temp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    const NAMES: &[&str] = &["r-dec.txt", "r-oct.txt", "r-nov.txt"];
+
+    #[test]
+    fn verifies_exact_cells_and_keeps_existing_edits_and_one_shot_approval() {
+        let root = fixture().unwrap();
+        let source = Scope::open(root.path()).unwrap();
+        let output = Scope::open(&root.path().join("drafts")).unwrap();
+        let mut comparison = source.compare(NAMES).unwrap();
+        assert_eq!(
+            comparison,
+            source
+                .compare(&["r-nov.txt", "r-dec.txt", "r-oct.txt"])
+                .unwrap()
+        );
+        comparison.focus_metrics();
+        comparison.make_table();
+        std::fs::write(output.path.join("summary.md"), "User edits\n").unwrap();
+        let mut draft = output.prepare(&source, comparison).unwrap();
+        assert!(draft.diff().starts_with("- User edits\n"));
+        assert!(draft.content().contains("r-nov.txt"));
+        let cells = draft.content().rsplit("\n\n").next().unwrap();
+        assert_eq!(
+            cells,
+            "| Metric | 2026-11-01 | 2026-12-01 |\n| --- | --- | --- |\n| latency | 135 ms | 0.12 s |\n| accuracy | Missing | 98.7 % |\n"
+        );
+        let stop = AtomicBool::new(false);
+        let receipt = draft.publish(&source, &output, &stop).unwrap();
+        assert_eq!(receipt.path.file_name().unwrap(), "summary-r2.md");
+        assert_eq!(
+            std::fs::read_to_string(&receipt.path).unwrap(),
+            draft.content()
+        );
+        assert_eq!(output.read("summary.md").unwrap(), "User edits\n");
+        assert!(draft.publish(&source, &output, &stop).is_err());
+        assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn refuses_duplicate_dates_traversal_and_symlinks() {
+        let root = fixture().unwrap();
+        let source = Scope::open(root.path()).unwrap();
+        assert!(source.compare(&["r-dec.txt", "r-dec.txt"]).is_err());
+        assert!(source.compare(&["../r-oct.txt", "r-dec.txt"]).is_err());
+        symlink(root.path().join("r-oct.txt"), root.path().join("alias.txt")).unwrap();
+        assert!(source.compare(&["alias.txt", "r-dec.txt"]).is_err());
+        let output = Scope::open(&root.path().join("drafts")).unwrap();
+        symlink(
+            root.path().join("r-oct.txt"),
+            output.path.join("summary.md"),
+        )
+        .unwrap();
+        assert!(
+            output
+                .prepare(&source, source.compare(NAMES).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cancellation_lock_and_newly_occupied_destination_leave_no_extra_drafts() {
+        let root = fixture().unwrap();
+        let source = Scope::open(root.path()).unwrap();
+        let output = Scope::open(&root.path().join("drafts")).unwrap();
+        let make = || {
+            output
+                .prepare(&source, source.compare(NAMES).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            make()
+                .publish(&source, &output, &AtomicBool::new(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let lock = Scope::open(&output.path).unwrap();
+        rustix::fs::flock(&lock.directory, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(
+            make()
+                .publish(&source, &output, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 0);
+        drop(lock);
+        let mut approved = make();
+        std::fs::write(output.path.join("summary.md"), "new user draft").unwrap();
+        assert!(
+            approved
+                .publish(&source, &output, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(output.read("summary.md").unwrap(), "new user draft");
+        assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 1);
+    }
+}
