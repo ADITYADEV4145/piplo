@@ -1,4 +1,4 @@
-use super::report_status;
+use super::{action_fixture::run_hero_drive, report_status};
 use objc2::rc::autoreleasepool;
 use piplo_workflows::{Scope, bundled_reports};
 use std::{
@@ -26,6 +26,14 @@ fn run(output: &Path) -> io::Result<()> {
         &mut input,
         "compare the latest two reports and make a summary",
     )?;
+    println!("Guide and Drive use an isolated synthetic app window. Type drive to open it.");
+    require(&mut input, "drive")?;
+    if run_hero_drive() != 0 {
+        return Err(io::Error::other(
+            "Drive did not verify the filtered document; nothing written",
+        ));
+    }
+    println!("Drive verified December draft #12. Return to Terminal for the offline comparison.");
     let mut comparison = source.compare(&["r-dec.txt", "r-oct.txt", "r-nov.txt"])?;
     println!(
         "Selected: {}, {}",

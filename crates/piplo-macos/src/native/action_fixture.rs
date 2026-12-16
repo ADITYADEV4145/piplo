@@ -1,4 +1,7 @@
-use super::ax::{ChangeWatch, press_fixture, trusted};
+use super::{
+    ax::{ChangeWatch, press_fixture, trusted},
+    panel::Panels,
+};
 use crate::FixtureMode;
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, Weak, autoreleasepool};
@@ -7,9 +10,9 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification,
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
-    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView,
-    NSWindow, NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScreen, NSScrollView, NSTextField,
+    NSView, NSWindow, NSWindowDidMoveNotification, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
@@ -19,7 +22,7 @@ use piplo_actions::{
     DocumentId, Expected, Filter, FixtureCapability, FixtureNote, Operation, Proposal, Purpose,
     Receipt, ReportControls, ReportPage, Retry, Row, Snapshot, Submission, is_fixture_request,
 };
-use piplo_perception::{Scope, Window};
+use piplo_perception::{Element, Guidance, Guide, Observation, Rect, Role, Scope, Source, Window};
 use piplo_policy::{Denial, Progress, Session, Staged};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -461,6 +464,23 @@ struct State {
     script_exit: u8,
     verified: Option<DocumentId>,
     dispatched: Option<Instant>,
+    hero: Option<HeroGuide>,
+}
+
+struct HeroGuide {
+    panels: Panels,
+    button: Retained<NSButton>,
+    next: Retained<NSButton>,
+    shown: bool,
+}
+
+fn guide_rect(rect: NSRect, screen_height: f64) -> Rect {
+    Rect {
+        x: rect.origin.x,
+        y: screen_height - rect.origin.y - rect.size.height,
+        width: rect.size.width,
+        height: rect.size.height,
+    }
 }
 
 impl State {
@@ -472,9 +492,15 @@ impl State {
         self.shown = None;
         self.shown_click = None;
         self.approve.setEnabled(false);
+        if let Some(hero) = &self.hero {
+            hero.panels.guide_outline(None, self.approve.mtm());
+        }
     }
 
     fn stop(&mut self, started: Instant, reason: &str) -> Option<u128> {
+        if self.hero.is_some() {
+            self.verified = None;
+        }
         self.fixture.drive_button.release();
         self.fixture.disarm_ax();
         let session = self.session.as_mut()?;
@@ -505,6 +531,13 @@ impl State {
         self.undo.setEnabled(false);
         self.fixture.scope.generation += 1;
         self.verified = None;
+        if let Some(hero) = &mut self.hero {
+            hero.shown = false;
+            if !is_fixture_request(text) {
+                self.message("Enter the invited report filter and open request to start Drive");
+                return;
+            }
+        }
         let state = self.fixture.read_state();
         let now = Instant::now();
         self.session = Some(if self.fixture.background_ax {
@@ -695,6 +728,58 @@ define_class!(
         #[unsafe(method(approve:))]
         fn approve(&self, _: Option<&AnyObject>) { self.dispatch(); }
 
+        #[unsafe(method(showHeroGuide:))]
+        fn show_hero_guide(&self, _: Option<&AnyObject>) {
+            let mut state = self.ivars().borrow_mut();
+            let Some(screen) = NSScreen::screens(self.mtm()).firstObject() else { return };
+            let Some(hero) = state.hero.as_ref() else { return };
+            if !state.fixture.window.isKeyWindow() || !state.approve.isEnabled() {
+                hero.panels.guide_outline(None, self.mtm());
+                state.message("Guide: enter the invited Drive request first");
+                return;
+            }
+            let window = &state.fixture.window;
+            let actual = state.fixture.read_state();
+            let height = screen.frame().size.height;
+            let label = state.approve.title().to_string();
+            let bounds = guide_rect(window.convertRectToScreen(
+                state.approve.convertRect_toView(state.approve.bounds(), None)
+            ), height);
+            let snapshot = Observation {
+                scope: actual.scope,
+                revision: actual.revision,
+                sampled: actual.sampled,
+                window_bounds: guide_rect(window.frame(), height),
+                elements: vec![Element {
+                    role: Role::Button,
+                    label,
+                    bounds,
+                    enabled: Some(true),
+                    operations: vec![],
+                    source: Source::Fixture,
+                    confidence: 1.0,
+                }],
+            };
+            let result = Guide::new(snapshot.scope, "Approve step")
+                .and_then(|mut guide| guide.update(&snapshot));
+            if let Some(Guidance::Outline(bounds)) = result {
+                hero.panels.guide_outline(Some(bounds), self.mtm());
+                state.hero.as_mut().unwrap().shown = true;
+                state.message("Guide: outlined Approve step. No action was taken.");
+            } else {
+                hero.panels.guide_outline(None, self.mtm());
+                state.message("Guide: the Approve step control is unavailable");
+            }
+        }
+
+        #[unsafe(method(clearHeroGuide:))]
+        fn clear_hero_guide(&self, _: &NSNotification) {
+            if let Ok(state) = self.ivars().try_borrow()
+                && let Some(hero) = &state.hero {
+                hero.panels.guide_outline(None, self.mtm());
+            }
+        }
+
         #[unsafe(method(stop:))]
         fn stop(&self, _: Option<&AnyObject>) {
             self.ivars().borrow_mut().stop(Instant::now(), "Stopped");
@@ -816,7 +901,13 @@ impl Controller {
                 state.stop(started, "Stopped");
                 return true;
             }
-            if hits(&state.approve, point) || hits(&state.undo, point) {
+            if hits(&state.approve, point)
+                || hits(&state.undo, point)
+                || state
+                    .hero
+                    .as_ref()
+                    .is_some_and(|hero| hits(&hero.button, point) || hits(&hero.next, point))
+            {
                 return false;
             }
         }
@@ -828,6 +919,10 @@ impl Controller {
         let mut owner = self.ivars().borrow_mut();
         let state = &mut *owner;
         let Some(proposal) = state.shown else { return };
+        if state.hero.as_ref().is_some_and(|hero| !hero.shown) {
+            state.message("Choose Guide: Approve before approving the first Drive step");
+            return;
+        }
         let click = state.shown_click;
         state.clear_proposal();
         state.undo.setEnabled(false);
@@ -1099,6 +1194,14 @@ fn hits(button: &NSButton, point: NSPoint) -> bool {
 }
 
 pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
+    run_fixture(mode, false)
+}
+
+pub(super) fn run_hero_drive() -> u8 {
+    run_fixture(FixtureMode::ForegroundDrive, true)
+}
+
+fn run_fixture(mode: FixtureMode, hero: bool) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
     };
@@ -1123,7 +1226,9 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
                 backing: NSBackingStoreType::Buffered,
                 defer: false]
         };
-        window.setTitle(&ns(if background_ax {
+        window.setTitle(&ns(if hero {
+            "Piplo · Report demo: Guide and Drive"
+        } else if background_ax {
             "Piplo · Background AX fixture (synthetic data)"
         } else if foreground_drive {
             "Piplo · Foreground Drive fixture (synthetic data)"
@@ -1137,7 +1242,11 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
         root.addSubview(&field);
         let status = label(
             &root,
-            "Type the fixture request and press Return",
+            if hero {
+                "Enter the invited request, choose Guide: Approve, then approve both steps."
+            } else {
+                "Type the fixture request and press Return"
+            },
             253.,
             mtm,
         );
@@ -1158,7 +1267,14 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
         let reorder = button(&root, "Reorder", 10., 18., mtm);
         let tie = button(&root, "Toggle tie", 144., 18., mtm);
         let reset = button(&root, "Reset fixture", 278., 18., mtm);
-        let quit = button(&root, "Quit", 412., 18., mtm);
+        let quit = button(
+            &root,
+            if hero { "Continue / close" } else { "Quit" },
+            412.,
+            18.,
+            mtm,
+        );
+        let hero_button = hero.then(|| button(&root, "Guide: Approve", 412., 63., mtm));
         approve.setEnabled(false);
         undo.setEnabled(false);
         let process = NSRunningApplication::currentApplication();
@@ -1209,6 +1325,12 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
             script_exit: u8::from(scripted),
             verified: None,
             dispatched: None,
+            hero: hero_button.as_ref().map(|button| HeroGuide {
+                panels: Panels::new(mtm),
+                button: button.clone(),
+                next: quit.clone(),
+                shown: false,
+            }),
         };
         // SAFETY: Bind only fixed selectors and retain the target until after the run loop.
         let controller: Retained<Controller> = unsafe {
@@ -1234,6 +1356,16 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
             ] {
                 button.setTarget(Some(&controller));
                 button.setAction(Some(selector));
+            }
+            if let Some(button) = hero_button.as_ref() {
+                button.setTarget(Some(&controller));
+                button.setAction(Some(sel!(showHeroGuide:)));
+                global.addObserver_selector_name_object(
+                    &controller,
+                    sel!(clearHeroGuide:),
+                    Some(NSWindowDidMoveNotification),
+                    Some(&window),
+                );
             }
             global.addObserver_selector_name_object(
                 &controller,
@@ -1288,9 +1420,20 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
         }
         let result = {
             let mut state = controller.ivars().borrow_mut();
+            let result = if let Some(hero) = &state.hero {
+                let observed = state.fixture.read_state();
+                u8::from(
+                    !hero.shown
+                        || state.verified != Some(DocumentId(12))
+                        || observed.opened != state.verified
+                        || observed.filter != Filter::December,
+                )
+            } else {
+                state.script_exit
+            };
             state.stop(Instant::now(), "Fixture closed");
             state.dismiss_timer();
-            state.script_exit
+            result
         };
         window.orderOut(None);
         result
