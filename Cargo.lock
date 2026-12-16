@@ -5080,6 +5080,7 @@ name = "piplo-providers"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "log",
  "piplo-models",
  "piplo-perception",
  "rustls",

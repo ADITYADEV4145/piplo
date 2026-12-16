@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use ureq::tls::TlsConfig;
+use ureq::{http::HeaderValue, tls::TlsConfig};
 
 pub trait Credentials {
     fn key(&self, provider: Provider) -> Result<Vec<u8>, Error>;
@@ -88,11 +88,14 @@ impl Transport {
         if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::CredentialUnavailable);
         }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| Error::CredentialUnavailable)?;
+        authorization.set_sensitive(true);
         let remaining = budget.deadline.saturating_duration_since(Instant::now());
         let response = self
             .agent
             .post(provider.destination())
-            .header("authorization", format!("Bearer {key}"))
+            .header("authorization", authorization)
             .header("content-type", "application/json")
             .header("accept-encoding", "identity")
             .config()
@@ -137,5 +140,10 @@ mod tests {
         assert_eq!(check_status(307), Err(Error::Unavailable));
         assert_eq!(check_status(401), Err(Error::Unavailable));
         assert_eq!(check_status(200), Ok(()));
+    }
+
+    #[test]
+    fn dependency_wire_tracing_is_disabled_even_in_debug_builds() {
+        assert!(log::STATIC_MAX_LEVEL < log::LevelFilter::Trace);
     }
 }
