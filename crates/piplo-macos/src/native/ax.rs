@@ -25,8 +25,9 @@ const MAX_DEPTH: usize = 9;
 const BUDGET: Duration = Duration::from_millis(200);
 const FALLBACK: Duration = Duration::from_millis(400);
 const STEP: Duration = Duration::from_millis(40);
+const MIN_INTERVAL: Duration = Duration::from_millis(75);
 static READER_BUSY: AtomicBool = AtomicBool::new(false);
-pub(super) type Reply = Result<Observation, &'static str>;
+pub(super) type Reply = Result<Option<Observation>, &'static str>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Selection {
@@ -129,6 +130,7 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
     let observer = attach(selection.pid, &app, &window, &dirty);
     let mut revision = 0;
     let mut next = Instant::now();
+    let mut earliest = next;
     while !canceled.load(Ordering::Relaxed) {
         if observer.is_some() {
             // SAFETY: Core Foundation exports this immutable run-loop mode for the process lifetime.
@@ -139,9 +141,12 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
         if canceled.load(Ordering::Relaxed) {
             break;
         }
-        if !dirty.replace(false) && Instant::now() < next {
+        let now = Instant::now();
+        if now < earliest || (!dirty.replace(false) && now < next) {
             continue;
         }
+        earliest = now + MIN_INTERVAL;
+        next = now + FALLBACK;
         let started = Instant::now();
         if !trusted(false) {
             publish(Err(
@@ -162,31 +167,27 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
             break;
         };
         if window_id(selection.pid, window_bounds) != Some(id) {
-            publish(Err("The selected window is no longer unambiguous"));
-            break;
+            publish(Ok(None));
+            continue;
         }
         match elements(&window, started + BUDGET, canceled) {
             Some(elements)
                 if self::bounds(&window) == Some(window_bounds)
                     && attribute(&app, "AXFocusedWindow")
                         .is_some_and(|focused| *focused == *AsRef::<CFType>::as_ref(&*window))
+                    && window_id(selection.pid, window_bounds) == Some(id)
                     && trusted(false) =>
             {
                 revision += 1;
-                publish(Ok(Observation {
+                publish(Ok(Some(Observation {
                     scope,
                     revision,
                     sampled: started,
                     window_bounds,
                     elements,
-                }));
+                })));
             }
-            Some(_) => {
-                publish(Err(
-                    "Window changed during observation; refocus and try again",
-                ));
-                break;
-            }
+            Some(_) => publish(Ok(None)),
             None => {
                 publish(Err(
                     "Accessibility tree was too large or too slow; try a simpler window",
@@ -194,7 +195,6 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
                 break;
             }
         }
-        next = Instant::now() + FALLBACK;
     }
     drop(observer);
 }
@@ -289,7 +289,11 @@ fn elements(
                     bounds,
                     enabled: attribute(&node, "AXEnabled")
                         .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::value)),
-                    operations: Vec::new(),
+                    operations: if kind == Role::Label {
+                        Vec::new()
+                    } else {
+                        operations(&node)
+                    },
                     source: Source::Accessibility,
                     confidence: 1.0,
                 });
@@ -349,6 +353,27 @@ fn children(node: &AXUIElement, limit: usize) -> Option<CFRetained<CFArray<CFTyp
     Some(unsafe {
         CFRetained::cast_unchecked(CFRetained::from_raw(NonNull::new(values.cast_mut())?))
     })
+}
+
+fn operations(node: &AXUIElement) -> Vec<String> {
+    let mut names = ptr::null();
+    // SAFETY: This API returns action names only, with a +1 CF array on success.
+    if unsafe { node.copy_action_names(NonNull::from(&mut names)) } != AXError::Success {
+        return Vec::new();
+    }
+    let Some(names) = NonNull::new(names.cast_mut()) else {
+        return Vec::new();
+    };
+    let names =
+        unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(CFRetained::from_raw(names)) };
+    names
+        .iter()
+        .take(8)
+        .filter_map(|name| {
+            let name = name.downcast_ref::<CFString>()?;
+            (name.length() <= 64).then(|| name.to_string())
+        })
+        .collect()
 }
 
 fn bounds(node: &AXUIElement) -> Option<Rect> {

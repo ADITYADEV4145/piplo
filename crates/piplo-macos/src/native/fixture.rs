@@ -2,8 +2,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton,
-    NSSecureTextField, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSAccessibility, NSAlert, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
+    NSButton, NSSecureTextField, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::Cell;
@@ -51,6 +51,15 @@ define_class!(
         fn quit(&self, _: Option<&AnyObject>) {
             NSApplication::sharedApplication(self.mtm()).stop(None);
         }
+
+        #[unsafe(method(dialog:))]
+        fn dialog(&self, _: Option<&AnyObject>) {
+            let dialog = NSAlert::new(self.mtm());
+            dialog.setMessageText(&NSString::from_str("December report"));
+            dialog.setInformativeText(&NSString::from_str("Synthetic dialog outside the selected window"));
+            dialog.addButtonWithTitle(&NSString::from_str("Close"));
+            dialog.runModal();
+        }
     }
 );
 
@@ -84,7 +93,7 @@ pub(crate) fn run_fixture() -> u8 {
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return 1;
         }
-        let frame = rect(0., 0., 390., 224.);
+        let frame = rect(0., 0., 480., 224.);
         // SAFETY: This titled fixture is created and retained on the main thread.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -125,6 +134,7 @@ pub(crate) fn run_fixture() -> u8 {
             ("Reorder", sel!(reorder:)),
             ("Rename", sel!(rename:)),
             ("Duplicate", sel!(duplicate:)),
+            ("Dialog", sel!(dialog:)),
             ("Quit", sel!(quit:)),
         ]
         .into_iter()

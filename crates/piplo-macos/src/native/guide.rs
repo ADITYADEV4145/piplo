@@ -96,9 +96,15 @@ impl Session {
             return Err("Guide stopped: focused app changed");
         }
         if let Some(reply) = self.reader.take() {
-            self.latest = Some(reply?);
+            self.latest = reply?;
+            let Some(snapshot) = self.latest.as_ref() else {
+                self.outline = None;
+                self.choices.clear();
+                self.status = "Guide · Window geometry changed; waiting for fresh bounds".into();
+                return Ok(true);
+            };
             if self.matcher.is_none() {
-                self.matcher = Guide::new(self.latest.as_ref().unwrap().scope, &self.query);
+                self.matcher = Guide::new(snapshot.scope, &self.query);
             }
             self.resolve();
             return Ok(true);
