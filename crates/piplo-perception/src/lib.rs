@@ -1,5 +1,7 @@
 //! Scoped read-only observations and Guide decisions.
 
+pub mod capture;
+
 pub const MAX_ELEMENTS: usize = 128;
 pub const MAX_LABEL_BYTES: usize = 256;
 
