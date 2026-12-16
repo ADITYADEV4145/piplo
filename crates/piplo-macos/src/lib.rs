@@ -19,3 +19,8 @@ pub fn run() -> u8 {
 pub fn run_fixture() -> u8 {
     native::run_fixture()
 }
+
+#[cfg(target_os = "macos")]
+pub fn run_action_fixture() -> u8 {
+    native::run_action_fixture()
+}

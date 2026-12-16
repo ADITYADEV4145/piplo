@@ -1,6 +1,7 @@
 //! AppKit entry points and run-loop ownership.
 #![allow(unsafe_code)]
 
+mod action_fixture;
 mod ax;
 mod capture;
 mod fixture;
@@ -34,7 +35,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
-pub(super) use fixture::run_fixture;
+pub(super) use {action_fixture::run_action_fixture, fixture::run_fixture};
 
 const ASK_KEY: &str = "PiploAskShortcutPreset";
 const FRAME_WINDOW: Duration = Duration::from_millis(750);

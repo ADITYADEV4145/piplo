@@ -1,12 +1,10 @@
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--guide-fixture")
-    {
-        piplo_macos::run_fixture().into()
-    } else {
-        piplo_macos::run().into()
+    let mut args = std::env::args();
+    match args.nth(1).as_deref() {
+        Some("--guide-fixture") => piplo_macos::run_fixture().into(),
+        Some("--action-fixture") => piplo_macos::run_action_fixture().into(),
+        _ => piplo_macos::run().into(),
     }
 }
 

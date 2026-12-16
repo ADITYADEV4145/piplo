@@ -264,9 +264,11 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "objc2-screen-capture-kit",
+ "piplo-actions",
  "piplo-core",
  "piplo-fixtures",
  "piplo-perception",
+ "piplo-policy",
  "piplo-runtime",
 ]
 
