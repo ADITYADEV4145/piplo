@@ -291,8 +291,10 @@ struct Run {
     connect_deadline: Instant,
     retry_at: Option<Instant>,
     retry_backoff: realtime::ReconnectBackoff,
-    mic: VoiceIo,
+    mic: Option<VoiceIo>,
     drain: Drain,
+    capture_retry_at: Instant,
+    reopen_capture_on_ready: bool,
     activity: realtime::Activity,
     lease_end: Instant,
     ledger: Ledger,
@@ -312,7 +314,7 @@ struct Run {
     turn: u64,
     item: String,
     handled: bool,
-    last_input: Instant,
+    capture_watchdog: realtime::CaptureWatchdog,
     ready: bool,
     processed: bool,
     pcm: Vec<i16>,
@@ -397,6 +399,20 @@ fn cloud_hold(ledger: &Ledger, amount: u64, cap: u64) -> Result<Reservation, &'s
         .map_err(|_| BUDGET_PAUSED)
 }
 
+fn open_capture() -> Result<(VoiceIo, Drain, bool), &'static str> {
+    Ok(match VoiceIo::start() {
+        Ok((mic, drain)) => (mic, drain, true),
+        Err(error) => {
+            eprintln!("Skydive: voice processing unavailable: {error}");
+            let (mic, drain) = VoiceIo::open(false).map_err(|error| {
+                eprintln!("Skydive: microphone capture start failed: {error}");
+                "Could not open the default microphone and speaker."
+            })?;
+            (mic, drain, false)
+        }
+    })
+}
+
 impl Run {
     fn start(socket: Socket) -> Result<Self, &'static str> {
         let ledger = Ledger::open_realtime_user().map_err(|_| "Cloud spend ledger unavailable.")?;
@@ -406,25 +422,17 @@ impl Run {
                 .as_deref(),
         );
         let mic_budget = cloud_hold(&ledger, MIC_HOLD, budget_cap).ok();
-        let (mic, drain, processed) = match VoiceIo::start() {
-            Ok((mic, drain)) => (mic, drain, true),
-            Err(error) => {
-                eprintln!("Skydive: voice processing unavailable: {error}");
-                let (mic, drain) = VoiceIo::open(false).map_err(|error| {
-                    eprintln!("Skydive: microphone capture start failed: {error}");
-                    "Could not open the default microphone and speaker."
-                })?;
-                (mic, drain, false)
-            }
-        };
+        let (mic, drain, processed) = open_capture()?;
         let now = Instant::now();
         Ok(Self {
             socket,
             connect_deadline: now + Duration::from_secs(10),
             retry_at: None,
             retry_backoff: realtime::ReconnectBackoff::default(),
-            mic,
+            mic: Some(mic),
             drain,
+            capture_retry_at: now,
+            reopen_capture_on_ready: false,
             activity: realtime::Activity::new(now),
             lease_end: now + MIC_LEASE,
             ledger,
@@ -445,7 +453,7 @@ impl Run {
             turn: 0,
             item: String::new(),
             handled: false,
-            last_input: Instant::now(),
+            capture_watchdog: realtime::CaptureWatchdog::new(now),
             ready: false,
             processed,
             pcm: Vec::with_capacity(FRAME),
@@ -485,12 +493,14 @@ impl Run {
             }
         }
         if self.budget_paused {
-            self.mic.pump()?;
+            if let Some(mic) = &mut self.mic {
+                mic.pump()?;
+            }
             self.drain.clear();
             panel.wave.setStringValue(&ns_string("Cloud paused"));
             return Ok(());
         }
-        self.audio_tick(panel, now)?;
+        self.audio_tick(panel, now);
         if let Some(retry_at) = self.retry_at {
             if now >= retry_at {
                 self.socket = Socket::open(self.socket.request.clone());
@@ -521,6 +531,10 @@ impl Run {
                 Event::Ready => {
                     eprintln!("Skydive: realtime session ready");
                     self.ready = true;
+                    if std::mem::take(&mut self.reopen_capture_on_ready) {
+                        self.restart_capture("reconnected to OpenAI");
+                        self.try_capture(panel);
+                    }
                     self.retry_backoff.reset();
                     if let Some(screen) = &mut self.screen {
                         screen.refresh();
@@ -558,7 +572,9 @@ impl Run {
                         self.approval = None;
                     }
                     eprintln!("Skydive: speech started");
-                    self.mic.silence();
+                    if let Some(mic) = &mut self.mic {
+                        mic.silence();
+                    }
                     let unplayed = self.jitter.take();
                     self.speech_ended = None;
                     self.interrupted = self.replying;
@@ -783,7 +799,10 @@ impl Run {
         samples: &[f32],
         now: Instant,
     ) -> Result<(), &'static str> {
-        self.mic.play(samples)?;
+        let Some(mic) = &mut self.mic else {
+            return Ok(());
+        };
+        mic.play(samples)?;
         let duration =
             Duration::from_secs_f64(samples.len() as f64 / f64::from(realtime::SAMPLE_RATE));
         let (_, _, end) = self.playback.get_or_insert((id, now, now));
@@ -793,7 +812,9 @@ impl Run {
 
     fn pause_budget(&mut self, panel: &ViewState) {
         self.budget_paused = true;
-        self.mic.silence();
+        if let Some(mic) = &mut self.mic {
+            mic.silence();
+        }
         self.jitter = None;
         self.reset_audio();
         self.stop_screen(panel);
@@ -803,14 +824,19 @@ impl Run {
         // SAFETY: Speech synthesis and the graph are both owned on this thread.
         let utterance =
             unsafe { AVSpeechUtterance::speechUtteranceWithString(&ns_string(BUDGET_PAUSED)) };
-        self.mic.speak(&self.speech, &utterance);
+        if let Some(mic) = &mut self.mic {
+            mic.speak(&self.speech, &utterance);
+        }
     }
 
     fn schedule_reconnect(&mut self, panel: &ViewState, now: Instant) {
         self.socket.log_close();
         self.socket.task.cancel();
         self.ready = false;
-        self.mic.silence();
+        if let Some(mic) = &mut self.mic {
+            mic.silence();
+        }
+        self.reopen_capture_on_ready = true;
         self.jitter = None;
         self.speech_ended = None;
         self.playback = None;
@@ -833,12 +859,48 @@ impl Run {
         eprintln!("Skydive: realtime connection lost; retrying");
     }
 
-    fn audio_tick(&mut self, panel: &ViewState, now: Instant) -> Result<(), &'static str> {
-        if !self.mic.running() {
-            return Err("Microphone disconnected or audio engine stopped. Microphone off.");
+    fn restart_capture(&mut self, reason: &str) {
+        eprintln!("Skydive: restarting microphone capture: {reason}");
+        self.mic = None;
+        self.drain.clear();
+        self.capture_retry_at = Instant::now();
+        self.reset_audio();
+    }
+
+    fn try_capture(&mut self, panel: &ViewState) {
+        match open_capture() {
+            Ok((mic, drain, processed)) => {
+                self.mic = Some(mic);
+                self.drain = drain;
+                self.processed = processed;
+                self.overflows = 0;
+                self.capture_watchdog.observed(Instant::now());
+                eprintln!("Skydive: microphone capture restarted (voice processing={processed})");
+            }
+            Err(_) => {
+                self.capture_retry_at = Instant::now() + Duration::from_secs(2);
+                panel
+                    .wave
+                    .setStringValue(&ns_string("Microphone unavailable · Retrying"));
+            }
         }
-        if self.mic.capture_failed() {
-            return Err("Microphone capture format or timestamp became invalid. Microphone off.");
+    }
+
+    fn audio_tick(&mut self, panel: &ViewState, now: Instant) {
+        let Some(mic) = &self.mic else {
+            if now >= self.capture_retry_at {
+                self.try_capture(panel);
+            }
+            return;
+        };
+        if !mic.running() || mic.capture_failed() {
+            let reason = if mic.capture_failed() {
+                "microphone format or timestamp became invalid"
+            } else {
+                "audio engine stopped"
+            };
+            self.restart_capture(reason);
+            return;
         }
         let overflows = self.drain.overflowed();
         if overflows != self.overflows {
@@ -849,12 +911,19 @@ impl Run {
             self.overflows = overflows;
             self.drain.clear();
             self.reset_audio();
+            // A full queue proves input arrived, and the queued (oldest) samples were discarded.
+            self.capture_watchdog.observed(now);
         }
         if !self.processed && (self.replying || self.playback.is_some() || self.jitter.is_some()) {
+            if self.drain.next_frame().is_some() {
+                self.capture_watchdog.observed(now);
+            } else if self.capture_watchdog.stalled(now) {
+                self.restart_capture("no microphone samples for three seconds");
+                return;
+            }
             self.drain.clear();
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
-            self.last_input = now;
             panel
                 .wave
                 .setStringValue(&ns_string(if self.playback.is_some() {
@@ -862,13 +931,13 @@ impl Run {
                 } else {
                     "Thinking · Microphone gated"
                 }));
-            return Ok(());
+            return;
         }
         for _ in 0..4096 {
             let Some(sample) = self.drain.next_frame() else {
                 break;
             };
-            self.last_input = now;
+            self.capture_watchdog.observed(now);
             if !self.resampler.push(sample, |pcm, _| {
                 self.wave.push(pcm);
                 self.pcm.push((pcm * 32768.).round() as i16);
@@ -886,8 +955,9 @@ impl Run {
                 self.reset_audio();
             }
         }
-        if now.duration_since(self.last_input) >= Duration::from_secs(3) {
-            return Err("No microphone samples. Check the selected input in Sound settings.");
+        if self.capture_watchdog.stalled(now) {
+            self.restart_capture("no microphone samples for three seconds");
+            return;
         }
         let bars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
         let wave: String = self
@@ -912,7 +982,6 @@ impl Run {
         panel
             .wave
             .setStringValue(&ns_string(&format!("{phase}  {wave}")));
-        Ok(())
     }
 
     fn reset_audio(&mut self) {

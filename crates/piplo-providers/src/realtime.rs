@@ -70,6 +70,22 @@ pub fn screen_interval(active: bool) -> Duration {
     Duration::from_secs(if active { 1 } else { 3 })
 }
 
+pub struct CaptureWatchdog(Instant);
+
+impl CaptureWatchdog {
+    pub fn new(now: Instant) -> Self {
+        Self(now)
+    }
+
+    pub fn observed(&mut self, now: Instant) {
+        self.0 = now;
+    }
+
+    pub fn stalled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.0) >= Duration::from_secs(3)
+    }
+}
+
 pub fn configure() -> String {
     let coordinates = || json!({"x":coordinate(), "y":coordinate()});
     json!({
@@ -475,6 +491,17 @@ mod tests {
     fn idle_screen_capture_slows_without_changing_the_active_rate() {
         assert_eq!(screen_interval(true), Duration::from_secs(1));
         assert_eq!(screen_interval(false), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn observing_an_overrun_grants_time_for_new_samples() {
+        let start = Instant::now();
+        let mut capture = CaptureWatchdog::new(start);
+        let overrun = start + Duration::from_secs(12);
+        assert!(capture.stalled(overrun));
+        capture.observed(overrun);
+        assert!(!capture.stalled(overrun));
+        assert!(capture.stalled(overrun + Duration::from_secs(3)));
     }
 
     #[test]
