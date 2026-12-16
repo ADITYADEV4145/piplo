@@ -11,6 +11,7 @@ mod local_planner;
 mod menu;
 mod panel;
 mod report_demo;
+mod report_status;
 mod shortcuts;
 mod voice_fixture;
 
@@ -75,6 +76,9 @@ pub(super) fn run() -> u8 {
 }
 
 fn handle_hotkey(stop: bool) {
+    if stop && report_status::stop_from_hotkey() {
+        return;
+    }
     let input = Instant::now();
     if let Some(app) = CONTROLLER.with_borrow(Clone::clone) {
         if stop {
