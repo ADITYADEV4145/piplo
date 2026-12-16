@@ -1,4 +1,4 @@
-use piplo_models::store::{QWEN, QWEN_TEXT, Store};
+use piplo_models::store::{QWEN, QWEN_4B, QWEN_TEXT, Store};
 use std::{env, ffi::OsStr, io, path::Path, process::ExitCode, time::Duration};
 
 fn main() -> ExitCode {
@@ -15,6 +15,7 @@ fn main() -> ExitCode {
 fn run(args: &[&OsStr]) -> io::Result<()> {
     let (manifest, args) = match args {
         [flag, rest @ ..] if *flag == "--metadata" => (QWEN_TEXT, rest),
+        [flag, rest @ ..] if *flag == "--metadata-4b" => (QWEN_4B, rest),
         _ => (QWEN, args),
     };
     match args {
@@ -51,9 +52,18 @@ fn run(args: &[&OsStr]) -> io::Result<()> {
                 .into();
             let path = store.install(
                 |file, offset| {
+                    let (source, revision) =
+                        if manifest.revision == QWEN_4B.revision && file.name == "tokenizer.json" {
+                            (
+                                "https://huggingface.co/Qwen/Qwen3-4B",
+                                "1cfa9a7208912126459214e8b04321603b3df60c",
+                            )
+                        } else {
+                            (manifest.source, manifest.revision)
+                        };
                     let url = format!(
                         "{}/resolve/{}/{}?download=true",
-                        manifest.source, manifest.revision, file.name
+                        source, revision, file.name
                     );
                     let mut request = agent.get(&url).header("accept-encoding", "identity");
                     if offset > 0 {
@@ -94,7 +104,7 @@ fn run(args: &[&OsStr]) -> io::Result<()> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: piplo-model [--metadata] <info | install ROOT | repair ROOT | import ROOT DIRECTORY | verify ROOT | remove ROOT>",
+                "Usage: piplo-model [--metadata | --metadata-4b] <info | install ROOT | repair ROOT | import ROOT DIRECTORY | verify ROOT | remove ROOT>",
             ));
         }
     }

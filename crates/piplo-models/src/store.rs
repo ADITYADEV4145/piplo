@@ -84,6 +84,25 @@ pub const QWEN_TEXT: Manifest = Manifest {
     ],
 };
 
+pub const QWEN_4B: Manifest = Manifest {
+    source: "https://huggingface.co/Qwen/Qwen3-4B-GGUF",
+    revision: "bc640142c66e1fdd12af0bd68f40445458f3869b",
+    license: "Apache-2.0",
+    runtime: "Candle 0.11.1; Q4_K_M GGUF CPU",
+    files: &[
+        Artifact {
+            name: "Qwen3-4B-Q4_K_M.gguf",
+            bytes: 2497280256,
+            sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+        },
+        Artifact {
+            name: "tokenizer.json",
+            bytes: 11422654,
+            sha256: "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        },
+    ],
+};
+
 pub struct Store<'a> {
     root: &'a Path,
     manifest: Manifest,

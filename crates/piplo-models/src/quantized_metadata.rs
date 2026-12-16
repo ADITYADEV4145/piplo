@@ -4,12 +4,36 @@ use candle_transformers::models::quantized_qwen3::ModelWeights;
 use std::{fs::File, path::Path};
 use tokenizers::Tokenizer;
 
+pub const QUALIFIED_MARGIN: f32 = 1.0;
+pub const REQUIRED_PHYSICAL_MEMORY: u64 = 16 * 1024 * 1024 * 1024;
+
 pub struct QuantizedMetadata {
     weights: ModelWeights,
     tokenizer: Tokenizer,
 }
 
 impl QuantizedMetadata {
+    pub fn load_installed(
+        root: &Path,
+        physical_memory: u64,
+        budget: &Budget,
+    ) -> Result<Self, ModelError> {
+        budget.check()?;
+        if physical_memory < REQUIRED_PHYSICAL_MEMORY {
+            return Err(ModelError::Unavailable(
+                "Qwen3-4B requires at least 16 GiB of physical memory".into(),
+            ));
+        }
+        let path = crate::store::Store::new(root, crate::store::QWEN_4B)
+            .active()
+            .map_err(unavailable)?;
+        Self::load(
+            &path.join("Qwen3-4B-Q4_K_M.gguf"),
+            &path.join("tokenizer.json"),
+            budget,
+        )
+    }
+
     pub fn load(weights: &Path, tokenizer: &Path, budget: &Budget) -> Result<Self, ModelError> {
         budget.check()?;
         let tokenizer = Tokenizer::from_file(tokenizer).map_err(unavailable)?;
@@ -92,4 +116,29 @@ fn forward(model: &mut ModelWeights, ids: Vec<u32>, offset: usize) -> Result<Vec
 
 fn unavailable(error: impl std::fmt::Display) -> ModelError {
     ModelError::Unavailable(format!("local Qwen3 GGUF: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn installed_model_fails_closed_without_memory_or_verified_weights() {
+        let budget = Budget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: Default::default(),
+        };
+        let invalid_root = Path::new("");
+        let low_memory =
+            QuantizedMetadata::load_installed(invalid_root, REQUIRED_PHYSICAL_MEMORY - 1, &budget);
+        assert!(
+            matches!(low_memory, Err(ModelError::Unavailable(reason)) if reason.contains("16 GiB"))
+        );
+        let invalid_store =
+            QuantizedMetadata::load_installed(invalid_root, REQUIRED_PHYSICAL_MEMORY, &budget);
+        assert!(
+            matches!(invalid_store, Err(ModelError::Unavailable(reason)) if reason.starts_with("local Qwen3 GGUF:"))
+        );
+    }
 }
