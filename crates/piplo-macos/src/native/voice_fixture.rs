@@ -1,3 +1,4 @@
+use super::local_planner::LocalPlanner;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
@@ -10,7 +11,8 @@ use objc2_app_kit::{
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_foundation::{
-    NSNotification, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSNotification, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSTimer,
 };
 use piplo_audio::{Drain, Resampler, Waveform, macos::Capture};
 use piplo_perception::{Scope, Window};
@@ -255,6 +257,7 @@ struct State {
     onset: u64,
     held: Option<(Plan, Instant, Option<Instant>)>,
     delay: bool,
+    local: Option<LocalPlanner>,
 }
 
 impl State {
@@ -282,6 +285,9 @@ impl State {
             self.indicator.setStringValue(&ns("Microphone off"));
         }
         self.turn.stop();
+        if let Some(local) = &mut self.local {
+            local.stop();
+        }
         self.held = None;
         self.transcript.setStringValue(&ns(""));
         self.message("Stopped. No pending command.");
@@ -345,6 +351,9 @@ impl State {
     }
 
     fn submit(&mut self, text: &str, last_voice: Option<Instant>) {
+        if let Some(local) = &mut self.local {
+            local.stop();
+        }
         let now = Instant::now();
         match self.turn.submit(text, now) {
             Outcome::Planned(plan) => {
@@ -369,6 +378,13 @@ impl State {
             }
             Outcome::Choose => {
                 self.held = None;
+                if let Some(local) = &mut self.local
+                    && LocalPlanner::accepts(text)
+                {
+                    let message = local.submit(text, self.scope);
+                    self.message(message);
+                    return;
+                }
                 self.message(
                     "Which report: December or November? Say 'open December' or 'open November'.",
                 );
@@ -408,6 +424,9 @@ impl State {
                 self.onset = onset;
                 self.turn.interrupt();
                 self.held = None;
+                if let Some(local) = &mut self.local {
+                    local.stop();
+                }
                 self.message("Speech detected; pending dispatch paused.");
             }
             if let Some(error) = shared.error.lock().expect("capture error").take() {
@@ -449,6 +468,11 @@ impl State {
             if shared.closed.load(Ordering::Acquire) && Arc::strong_count(&shared) == 2 {
                 self.capture = None;
             }
+        }
+        if let Some(local) = &mut self.local
+            && let Some(status) = local.tick(self.scope)
+        {
+            self.message(&status);
         }
         let now = Instant::now();
         if let Some((plan, due, last_voice)) = self.held
@@ -555,6 +579,22 @@ define_class!(
         fn end(&self, _: &AnyObject) { self.ivars().borrow_mut().finish(); }
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) { self.ivars().borrow_mut().stop(); }
+        #[unsafe(method(approveLocal:))]
+        fn approve_local(&self, _: &AnyObject) {
+            let mut s = self.ivars().borrow_mut();
+            if !s.window.isKeyWindow() || s.capture.as_ref().is_some_and(|capture| {
+                capture.onset.load(Ordering::Acquire) != s.onset || capture.signal.load(Ordering::Acquire) == STOP
+            }) {
+                s.stop();
+                return;
+            }
+            let scope = s.scope;
+            if let Some(command) = s.local.as_mut().and_then(|local| local.approve(scope)) {
+                s.submit(command, None);
+            } else {
+                s.message("No fresh local proposal to approve.");
+            }
+        }
         #[unsafe(method(sleep:))]
         fn sleep(&self, _: &NSNotification) { self.ivars().borrow_mut().stop(); }
         #[unsafe(method(typed:))]
@@ -575,7 +615,7 @@ define_class!(
     }
 );
 
-pub(crate) fn run_voice_fixture() -> u8 {
+pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
     };
@@ -591,7 +631,11 @@ pub(crate) fn run_voice_fixture() -> u8 {
             initWithContentRect: frame, styleMask: NSWindowStyleMask::Titled,
             backing: NSBackingStoreType::Buffered, defer: false]
         };
-        window.setTitle(&ns("Piplo · Local voice report fixture"));
+        window.setTitle(&ns(if model_root.is_some() {
+            "Piplo · Local model opt-in · Voice and text"
+        } else {
+            "Piplo · Deterministic voice and text"
+        }));
         let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
         window.setContentView(Some(&root));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), at(15., 211., 490., 25.));
@@ -631,6 +675,7 @@ pub(crate) fn run_voice_fixture() -> u8 {
                 let (decoder, readiness) = decode(PathBuf::from(dir));
                 (Some(decoder), Some(readiness))
             });
+        let opt_in = model_root.is_some();
         let state = State {
             window: window.clone(),
             field: field.clone(),
@@ -646,6 +691,8 @@ pub(crate) fn run_voice_fixture() -> u8 {
             onset: 0,
             held: None,
             delay: false,
+            local: model_root
+                .map(|root| LocalPlanner::new(root, NSProcessInfo::processInfo().physicalMemory())),
         };
         // SAFETY: Bind live main-thread controls to this controller for the duration of app.run().
         let owner: Retained<Controller> = unsafe {
@@ -674,6 +721,14 @@ pub(crate) fn run_voice_fixture() -> u8 {
                 button.setTarget(Some(&owner));
                 button.setAction(Some(action));
                 root.addSubview(&button);
+            }
+            if opt_in {
+                let approve =
+                    NSButton::initWithFrame(NSButton::alloc(mtm), at(256., 8., 115., 32.));
+                approve.setTitle(&ns("Approve"));
+                approve.setTarget(Some(&owner));
+                approve.setAction(Some(sel!(approveLocal:)));
+                root.addSubview(&approve);
             }
             field.setTarget(Some(&owner));
             field.setAction(Some(sel!(typed:)));

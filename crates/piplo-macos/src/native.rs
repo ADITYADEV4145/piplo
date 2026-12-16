@@ -6,6 +6,7 @@ mod ax;
 mod capture;
 mod fixture;
 mod guide;
+mod local_planner;
 mod menu;
 mod panel;
 mod shortcuts;
