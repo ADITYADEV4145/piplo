@@ -4,7 +4,7 @@
 
 `piplo-desktop --call` supports hands-free app launch/switch/quit, HTTPS browsing and search, Finder folders, foreground inspection, scoped TextEdit insertion, and the existing report fixture. Mutations require one-turn spoken approval and independent readback before success is announced. Offline is the default; the optional P05 model remains scoped to report selection. Apple voice-processing I/O keeps the mic open during replies when available; the UI identifies gated fallback. `--mic-check` reports capture levels, voice boundaries, and local transcripts without performing desktop actions. The reported Mac run fell back after Core Audio error `-10875`; the cause of the missing transcript has not been verified. Follow the [Mac checklist](call-mac-verification.md) to verify physical capture and desktop actions.
 
-The [Skydive-style voice preview](skydive-preview.md) adds opt-in OpenAI Realtime audio, separately consented main-display capture and pointing, and approved scoped desktop actions. It does not offer arbitrary pointer or keyboard automation.
+The [Skydive-style voice preview](skydive-preview.md) adds OpenAI Realtime audio and capture of the display under the pointer, scoped native pointer and keyboard input, spoken confirmation for sensitive inputs, and a single-click Responses grounding fallback. The preview waits for completed speech and does not run autonomous multi-step desktop workflows.
 
 ## P08 — Performance, reliability and release
 
