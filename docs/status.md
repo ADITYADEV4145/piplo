@@ -1,5 +1,15 @@
 # Phase status
 
+## P06 — Scoped provider routing and budget controls
+
+1. **Contracts:** Jev 1.14 and GPT-5.4 Responses use bounded, typed candidate choices. OpenAI image input exists at the boundary but neither profile interface sends images. GPT-6 Luna Decisions is a text-only fixture comparison and cannot be called live.
+2. **Privacy:** The terminal fixture and native voice/text fixture start Offline. Both show the destination, outgoing request and labels, and require a separate Send. Provider choices must pass local policy and a separate Approve. Credentials come from macOS Keychain; TLS destinations are fixed, redirects and proxies disabled, and errors redacted. There is no outbound audio path.
+3. **Routing:** Exact commands bypass transport in all profiles. Native Hybrid explicitly opts into Jev for ambiguous report selection; native Cloud uses OpenAI. Offline can use opt-in Qwen3-4B. No route silently falls back to another provider. Stop or a context change drops the active async request and invalidates late results. OpenAI proposals require a complete terminal stream event.
+4. **Costs:** Live entry points use SQLite with atomic daily admission across processes and restarts. Pending reservations after a crash count against the day’s cap. The ledger separates provider charges, estimates and verified completions by unit. These are local, not account-wide, limits.
+5. **Evaluation:** The Rust runner compares identical synthetic tasks across deterministic-only, Offline without weights, direct OpenAI replay, Hybrid/Jev replay, Luna Decisions replay and the opt-in qualified Offline Qwen3-4B route. Provider replays measure fixture parsing, budgeting and verified readback, not live quality or latency.
+
+**Evidence and remaining work:** See [P06 verification](p06-cloud-verification.md). Use hosted Apple Silicon CI for native build/test evidence. Physical Mac UI and authorized live provider smoke tests remain pending. Next: P07 workflows and verified report comparison.
+
 ## P05 — Offline deterministic planner and opt-in local metadata
 
 1. **Interfaces and routing:** `piplo-models` defines deadline, cancellation, modality, provenance, size and memory limits, plus typed decision, grounding, planning and optional answer interfaces. The desktop voice/text fixture resolves known commands locally. With explicit opt-in, unresolved find/open/show requests go to one local worker; a typed selection goes through the local planner and requires separate approval. Ordinary desktop and voice launches remain deterministic.
