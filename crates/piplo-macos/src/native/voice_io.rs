@@ -41,9 +41,15 @@ impl VoiceIo {
         unsafe {
             let engine = AVAudioEngine::new();
             let mic = engine.inputNode();
+            let output = engine.outputNode();
             mic.setVoiceProcessingEnabled_error(true)
-                .map_err(|error| error.localizedDescription().to_string())?;
-            if !mic.isVoiceProcessingEnabled() || !engine.outputNode().isVoiceProcessingEnabled() {
+                .map_err(|error| format!("enable input voice processing: {error}"))?;
+            if !output.isVoiceProcessingEnabled() {
+                output
+                    .setVoiceProcessingEnabled_error(true)
+                    .map_err(|error| format!("enable output voice processing: {error}"))?;
+            }
+            if !mic.isVoiceProcessingEnabled() || !output.isVoiceProcessingEnabled() {
                 return Err("Voice processing was not enabled on both I/O nodes.".into());
             }
             let capture = mic.outputFormatForBus(0);
@@ -62,8 +68,10 @@ impl VoiceIo {
             )
             .ok_or("Could not create the speech playback format.")?;
             let player = AVAudioPlayerNode::new();
+            let mixer = engine.mainMixerNode();
             engine.attachNode(&player);
-            engine.connect_to_format(&player, &engine.mainMixerNode(), Some(&format));
+            engine.connect_to_format(&mixer, &output, Some(&capture));
+            engine.connect_to_format(&player, &mixer, Some(&format));
 
             let failed = Arc::clone(&input_failed);
             let state = Mutex::new((input, None::<(i64, Instant)>));
@@ -122,7 +130,7 @@ impl VoiceIo {
             };
             io.engine
                 .startAndReturnError()
-                .map_err(|error| error.localizedDescription().to_string())?;
+                .map_err(|error| format!("start voice processing engine ({rate} Hz): {error}"))?;
             Ok((io, drain))
         }
     }
