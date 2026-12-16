@@ -199,3 +199,203 @@ fn cancel_before_stage_after_stage_after_approval_and_after_dispatch() {
         );
     }
 }
+
+#[test]
+fn reorders_between_steps_and_verifies_exact_document_without_an_ack() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    let mut session = Session::new(SCOPE, now);
+    let filter = stage(
+        &mut session,
+        Proposal::december(&fixture.state, now),
+        &fixture,
+        now,
+    );
+    let receipt = session.dispatch(filter, &mut fixture, now).unwrap();
+    assert_eq!(
+        session.dispatch(filter, &mut fixture, now),
+        Err(Denial::Busy)
+    );
+    assert_eq!(
+        session.poll(&fixture, now),
+        Progress::Verified {
+            receipt,
+            observed: Expected::Filter(Filter::December),
+            stopped: false,
+        }
+    );
+    fixture.state.rows.reverse();
+    fixture.state.revision += 1;
+    let open = stage(
+        &mut session,
+        Proposal::latest(&fixture.state, now).unwrap(),
+        &fixture,
+        now,
+    );
+    let receipt = session.dispatch(open, &mut fixture, now).unwrap();
+    assert_eq!(
+        session.poll(&fixture, now),
+        Progress::Verified {
+            receipt,
+            observed: Expected::Document(LATEST),
+            stopped: false,
+        }
+    );
+    assert_eq!(session.poll(&fixture, now), Progress::Idle);
+    assert_eq!(
+        session.dispatch(open, &mut fixture, now),
+        Err(Denial::Approval)
+    );
+    assert_eq!(fixture.mutations, 2);
+    assert_eq!(fixture.submissions.len(), 2);
+}
+
+#[test]
+fn delayed_state_without_ack_can_reconcile_but_user_takeover_cannot() {
+    let now = Instant::now();
+    for takeover in [false, true] {
+        let mut fixture = Fixture::new(now);
+        fixture.apply = false;
+        let mut session = Session::new(SCOPE, now);
+        let token = stage(
+            &mut session,
+            Proposal::december(&fixture.state, now),
+            &fixture,
+            now,
+        );
+        let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+        assert_eq!(session.poll(&fixture, now), Progress::InFlight(receipt));
+        let later = now + Duration::from_millis(100);
+        fixture.apply(Operation::SetFilter(Filter::December));
+        fixture.state.sampled = later;
+        if takeover {
+            fixture.state.user_epoch += 1;
+        }
+        let result = session.poll(&fixture, later);
+        if takeover {
+            assert_eq!(result, Progress::Uncertain(receipt));
+            assert_eq!(
+                session.stage(
+                    Proposal::december(&fixture.state, later),
+                    &fixture.state,
+                    later
+                ),
+                Err(Denial::Canceled)
+            );
+        } else {
+            assert_eq!(
+                result,
+                Progress::Verified {
+                    receipt,
+                    observed: Expected::Filter(Filter::December),
+                    stopped: false
+                }
+            );
+        }
+        assert_eq!(fixture.submissions.len(), 1);
+    }
+}
+
+#[test]
+fn lying_success_retries_only_the_idempotent_filter_once() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    fixture.apply = false;
+    let mut session = Session::new(SCOPE, now);
+    let token = stage(
+        &mut session,
+        Proposal::december(&fixture.state, now),
+        &fixture,
+        now,
+    );
+    let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+    let later = now + VERIFY_TIMEOUT;
+    fixture.state.sampled = later;
+    assert_eq!(
+        session.poll(&fixture, later),
+        Progress::RetryAvailable(receipt)
+    );
+    let token = stage(
+        &mut session,
+        Proposal::december(&fixture.state, later),
+        &fixture,
+        later,
+    );
+    let receipt = session.dispatch(token, &mut fixture, later).unwrap();
+    fixture.state.sampled = later + VERIFY_TIMEOUT;
+    assert_eq!(
+        session.poll(&fixture, fixture.state.sampled),
+        Progress::Uncertain(receipt)
+    );
+    assert_eq!(fixture.mutations, 0);
+    assert_eq!(fixture.submissions.len(), 2);
+}
+
+#[test]
+fn open_never_retries_and_wrong_document_is_not_success() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    fixture.state.filter = Filter::December;
+    let mut session = Session::new(SCOPE, now);
+    assert_eq!(
+        session.stage(Proposal::december(&fixture.state, now), &fixture.state, now),
+        Ok(Staged::AlreadyObserved(Expected::Filter(Filter::December)))
+    );
+    fixture.apply = false;
+    let token = stage(
+        &mut session,
+        Proposal::latest(&fixture.state, now).unwrap(),
+        &fixture,
+        now,
+    );
+    let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+    fixture.apply(Operation::OpenDraft(DocumentId(10)));
+    let later = now + VERIFY_TIMEOUT;
+    fixture.state.sampled = later;
+    assert_eq!(session.poll(&fixture, later), Progress::Uncertain(receipt));
+    assert_eq!(fixture.submissions.len(), 1);
+}
+
+#[test]
+fn undo_only_restores_captured_filter_when_user_has_not_edited() {
+    let now = Instant::now();
+    for edited in [true, false] {
+        let mut fixture = Fixture::new(now);
+        let mut session = Session::new(SCOPE, now);
+        let token = stage(
+            &mut session,
+            Proposal::december(&fixture.state, now),
+            &fixture,
+            now,
+        );
+        session.dispatch(token, &mut fixture, now).unwrap();
+        assert!(matches!(
+            session.poll(&fixture, now),
+            Progress::Verified { .. }
+        ));
+        if edited {
+            fixture.state.user_epoch += 1;
+        }
+        let undo = session.undo_proposal(&fixture.state, now);
+        if edited {
+            assert_eq!(undo, Err(Denial::Unsupported));
+            assert_eq!(fixture.mutations, 1);
+        } else {
+            let token = stage(&mut session, undo.unwrap(), &fixture, now);
+            let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+            assert_eq!(
+                session.poll(&fixture, now),
+                Progress::Verified {
+                    receipt,
+                    observed: Expected::Filter(Filter::All),
+                    stopped: false,
+                }
+            );
+            assert_eq!(fixture.mutations, 2);
+            assert_eq!(
+                session.undo_proposal(&fixture.state, now),
+                Err(Denial::Unsupported)
+            );
+        }
+    }
+}
