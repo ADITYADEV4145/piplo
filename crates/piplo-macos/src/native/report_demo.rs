@@ -27,14 +27,19 @@ fn run(output: &Path) -> io::Result<()> {
     let root = fixture()?;
     let source = Scope::open(root.path())?;
     let target = Scope::open(output)?;
-    let mut comparison = source.compare(&["r-dec.txt", "r-oct.txt", "r-nov.txt"])?;
     println!("Offline · synthetic reports · no network or app activation during writing.");
+    println!("Type: Compare the latest two reports and make a summary");
+    let mut input = io::stdin().lock();
+    require(
+        &mut input,
+        "compare the latest two reports and make a summary",
+    )?;
+    let mut comparison = source.compare(&["r-dec.txt", "r-oct.txt", "r-nov.txt"])?;
     println!(
         "Selected: {}, {}",
         comparison.previous.source, comparison.latest.source
     );
     println!("Type: Actually, only compare latency and accuracy");
-    let mut input = io::stdin().lock();
     require(&mut input, "actually, only compare latency and accuracy")?;
     comparison.focus_metrics();
     println!("Type: Make it a table");
