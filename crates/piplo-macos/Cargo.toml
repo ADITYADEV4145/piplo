@@ -19,6 +19,7 @@ piplo-planner = { path = "../piplo-planner" }
 piplo-policy = { path = "../piplo-policy" }
 piplo-providers = { path = "../piplo-providers" }
 piplo-speech = { path = "../piplo-speech" }
+piplo-workflows = { path = "../piplo-workflows" }
 block2 = "=0.6.2"
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "block2"] }
 objc2 = "=0.6.5"
@@ -39,7 +40,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std", "NSArray", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
-    "NSNotification", "NSProcessInfo", "NSRunLoop", "NSString", "NSTimer", "NSUserDefaults", "NSValue",
+    "NSNotification", "NSProcessInfo", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "std", "CAAnimation", "CADisplayLink", "CALayer", "CAMediaTiming", "CATransaction",

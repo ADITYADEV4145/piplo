@@ -5215,6 +5215,7 @@ dependencies = [
  "piplo-providers",
  "piplo-runtime",
  "piplo-speech",
+ "piplo-workflows",
 ]
 
 [[package]]

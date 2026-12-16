@@ -3,6 +3,15 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args();
     match args.nth(1).as_deref() {
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
+        Some("--report-demo") => match (args.next(), args.next()) {
+            (Some(output), None) => {
+                piplo_macos::run_report_demo(std::path::Path::new(&output)).into()
+            }
+            _ => {
+                eprintln!("Usage: piplo-desktop --report-demo OUTPUT_DIRECTORY");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some("--voice-fixture") => match (args.next().as_deref(), args.next(), args.next()) {
             (None, None, None) => piplo_macos::run_voice_fixture(None).into(),
             (Some("--local-model"), Some(root), None) => {

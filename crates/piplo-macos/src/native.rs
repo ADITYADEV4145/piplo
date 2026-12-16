@@ -10,6 +10,7 @@ mod guide;
 mod local_planner;
 mod menu;
 mod panel;
+mod report_demo;
 mod shortcuts;
 mod voice_fixture;
 
@@ -38,6 +39,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
+pub(super) use report_demo::run_report_demo;
 pub(super) use voice_fixture::run_voice_fixture;
 pub(super) use {action_fixture::run_action_fixture, fixture::run_fixture};
 
