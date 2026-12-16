@@ -261,7 +261,7 @@ pub enum Event {
     Ready,
     SpeechStarted(String),
     Committed(String),
-    UserDelta(String),
+    UserDelta(String, String),
     UserDone(String, String),
     ToolCall(String, Option<Tool>),
     ReplyStarted,
@@ -285,7 +285,10 @@ pub fn event(raw: &str) -> Event {
             text("item_id").map_or(Event::Failed, Event::Committed)
         }
         Some("conversation.item.input_audio_transcription.delta") => {
-            text("delta").map_or(Event::Failed, Event::UserDelta)
+            match (text("item_id"), text("delta")) {
+                (Some(id), Some(delta)) => Event::UserDelta(id, delta),
+                _ => Event::Failed,
+            }
         }
         Some("conversation.item.input_audio_transcription.completed") => {
             match (text("item_id"), text("transcript")) {
@@ -412,6 +415,26 @@ mod tests {
         assert!(transcription.get("language").is_none());
         assert_eq!(vad["create_response"], false);
         assert_eq!(vad["interrupt_response"], true);
+    }
+
+    #[test]
+    fn distinguishes_committed_audio_and_preserves_the_transcription_language() {
+        assert_eq!(
+            event(r#"{"type":"input_audio_buffer.committed","item_id":"turn-2"}"#),
+            Event::Committed("turn-2".into())
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"turn-2","delta":"नमस्ते"}"#
+            ),
+            Event::UserDelta("turn-2".into(), "नमस्ते".into())
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"turn-2","transcript":"नमस्ते दुनिया"}"#
+            ),
+            Event::UserDone("turn-2".into(), "नमस्ते दुनिया".into())
+        );
     }
 
     #[test]

@@ -242,8 +242,10 @@ struct Run {
     interrupted: bool,
     playback: Option<(String, Instant, Instant)>,
     user: String,
-    request: Option<String>,
-    active_request: String,
+    request_queued: bool,
+    request_started: bool,
+    active_request: Option<String>,
+    waiting_tool: Option<(String, Option<Tool>)>,
     reply: String,
 }
 
@@ -358,8 +360,10 @@ impl Run {
             interrupted: false,
             playback: None,
             user: String::new(),
-            request: None,
-            active_request: String::new(),
+            request_queued: false,
+            request_started: false,
+            active_request: None,
+            waiting_tool: None,
             reply: String::new(),
         })
     }
@@ -420,12 +424,20 @@ impl Run {
                         self.socket.send(&realtime::truncate(&id, played_ms));
                     }
                     self.user.clear();
-                    self.request = None;
+                    self.request_queued = false;
+                    self.request_started = false;
+                    self.active_request = None;
+                    self.waiting_tool = None;
                     self.ground_request = None;
                     self.ground_job = None;
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
-                Event::UserDelta(text) => {
+                Event::Committed(id)
+                    if id == self.item && self.approval.is_none() && !self.request_started =>
+                {
+                    self.request_queued = true;
+                }
+                Event::UserDelta(id, text) if id == self.item => {
                     update(&mut self.user, &panel.user, "You", &text);
                 }
                 Event::UserDone(id, text) if id == self.item => {
@@ -453,22 +465,39 @@ impl Run {
                             return Ok(());
                         }
                     }
-                    if !text.trim().is_empty() && self.socket.at_turn(self.turn) {
-                        self.request = Some(text);
+                    if !self.socket.at_turn(self.turn) {
+                        return Ok(());
+                    }
+                    if text.trim().is_empty() {
+                        self.request_queued = false;
+                    } else {
+                        self.active_request = Some(text);
+                        if !self.request_started {
+                            self.request_queued = true;
+                        }
+                    }
+                    if let Some((id, tool)) = self.waiting_tool.take() {
+                        self.finish_tool(panel, now, &id, tool);
                     }
                 }
                 Event::ToolCall(id, tool) => {
-                    let status = if self.interrupted
+                    if self.interrupted
                         || !self.replying
                         || self.handled
                         || !self.socket.at_turn(self.turn)
                     {
-                        "Ignored stale or duplicate tool call. No action."
+                        self.socket.send(&realtime::tool_result(
+                            &id,
+                            "Ignored stale or duplicate tool call. No action.",
+                        ));
                     } else {
                         self.handled = true;
-                        self.propose(panel, now, tool)
-                    };
-                    self.socket.send(&realtime::tool_result(&id, status));
+                        if self.active_request.is_some() {
+                            self.finish_tool(panel, now, &id, tool);
+                        } else {
+                            self.waiting_tool = Some((id, tool));
+                        }
+                    }
                 }
                 Event::ReplyStarted => eprintln!("Skydive: response started"),
                 Event::ReplyAudio(id, samples)
@@ -500,17 +529,15 @@ impl Run {
                 _ => {}
             }
         }
-        if !self.replying
-            && self.socket.at_turn(self.turn)
-            && let Some(request) = self.request.take()
-        {
+        if !self.replying && self.socket.at_turn(self.turn) && self.request_queued {
             let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
             budget.mark_sent();
             self.reply_budget = Some(budget);
             self.replying = true;
             self.interrupted = false;
+            self.request_queued = false;
+            self.request_started = true;
             self.handled = false;
-            self.active_request = request;
             self.reply_frame = self.last_frame.as_ref().map(|frame| frame.fingerprint);
             self.reply.clear();
             panel.reply.setStringValue(&ns_string("Piplo: …"));
@@ -599,7 +626,9 @@ impl Run {
         let _ = self.connecting_audio.take();
         self.approval = None;
         self.item.clear();
-        self.request = None;
+        self.request_queued = false;
+        self.active_request = None;
+        self.waiting_tool = None;
         self.ground_request = None;
         self.ground_job = None;
         self.interrupted = self.replying;
@@ -608,7 +637,19 @@ impl Run {
         }
     }
 
+    fn finish_tool(&mut self, panel: &ViewState, now: Instant, id: &str, tool: Option<Tool>) {
+        let status = if self.socket.at_turn(self.turn) {
+            self.propose(panel, now, tool)
+        } else {
+            "Ignored stale tool call. No action."
+        };
+        self.socket.send(&realtime::tool_result(id, status));
+    }
+
     fn propose(&mut self, panel: &ViewState, now: Instant, tool: Option<Tool>) -> &'static str {
+        let Some(utterance) = self.active_request.as_deref() else {
+            return "No completed voice request. No action.";
+        };
         let frame = self.last_frame.as_ref().filter(|frame| {
             self.reply_frame == Some(frame.fingerprint)
                 && now.duration_since(frame.observed) < Duration::from_secs(3)
@@ -626,14 +667,13 @@ impl Run {
                     ));
                     return "Accessibility permission is required for desktop input.";
                 }
-                let input =
-                    match Prepared::new(input, frame.map(Seen::geometry), &self.active_request) {
-                        Ok(input) => input,
-                        Err(error) => {
-                            panel.status.setStringValue(&ns_string(error));
-                            return error;
-                        }
-                    };
+                let input = match Prepared::new(input, frame.map(Seen::geometry), utterance) {
+                    Ok(input) => input,
+                    Err(error) => {
+                        panel.status.setStringValue(&ns_string(error));
+                        return error;
+                    }
+                };
                 if input.review {
                     let label = format!("{}? Say Yes to confirm.", input.description);
                     return self.confirm(panel, now, Effect::Input(Box::new(input)), &label);
@@ -669,7 +709,7 @@ impl Run {
         match desktop_call::resolve(intent) {
             Ok(Resolved::Preview { action, label }) => {
                 let effect = Effect::Desktop(action);
-                if sensitive(&self.active_request) || sensitive(&label) {
+                if sensitive(utterance) || sensitive(&label) {
                     self.confirm(panel, now, effect, &format!("{label} Say Yes to confirm."))
                 } else {
                     self.dispatch(panel, now, effect)
