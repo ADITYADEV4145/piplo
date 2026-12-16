@@ -28,7 +28,7 @@ On Apple Silicon, try P03's isolated action window:
 cargo run --locked -p piplo-desktop -- --action-fixture
 ```
 
-Type `Filter reports to December and open the latest draft`. Approve the filter, then approve the proposed draft. The fixture reorders its rows and verifies document **#12** from the resulting view. Use **Toggle tie** before a request to test ambiguity, or **Stop** / Escape to revoke the pending step. No other app is changed. See the [P03 Mac checklist](docs/p03-mac-verification.md).
+Type `Filter reports to December and open the latest draft`. Approve the filter, then approve the proposed draft. The fixture reorders its rows and verifies document **#12** from the resulting view. Use **Toggle tie** before a request to test ambiguity, or **Stop** / Escape to revoke the pending step. Add `--foreground-drive` after `--action-fixture` to opt into a confirmed click inside the fixture, or `--background-ax` to use only Accessibility for dispatch. No other app is changed. See the [P03 Mac checklist](docs/p03-mac-verification.md).
 
 ## Try the offline demo
 
