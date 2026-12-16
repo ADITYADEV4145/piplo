@@ -124,7 +124,7 @@ impl Prepared {
                         unsafe {
                             CGEvent::keyboard_set_unicode_string(
                                 Some(&event),
-                                unicode.len(),
+                                unicode.len() as u64,
                                 unicode.as_ptr(),
                             )
                         };
