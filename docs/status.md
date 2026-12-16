@@ -1,5 +1,17 @@
 # Phase status
 
+## P05 — Fully offline intelligence (incomplete; not pushed)
+
+1. **Interfaces and routing:** `piplo-models` defines deadline, cancellation, modality, provenance, size and memory limits, plus typed decision, grounding, planning and optional answer interfaces. `piplo-planner` resolves exact labels before asking a model for a bounded selection and can escalate once to a crop. The CLI fixture owns its session and requires approval. The native desktop and voice session are not connected to this path.
+2. **Model:** Neither Candle prototype qualified. Qwen3-VL-2B-Instruct chose the wrong report for both text and RGB after constrained scoring. Qwen3-0.6B found one correct held-out target and abstained on five cases, including the unseen paraphrase. Both use original BF16 weights, F32 CPU computation on Linux, and an experimental BF16 Metal path. Neither is enabled in the application. Reference Mac inference and memory are pending.
+3. **Management:** Both manifests pin the source, revision, runtime, license, file sizes and SHA-256 hashes. The explicit installer provides HTTPS resume, local import, verification, repair, atomic activation and removal. The separate CLI runtime does not download anything. `piplo-cli offline` labels its deterministic limits.
+4. **Admission:** The planner binds one proposal to a scope, revision, generation and deadline, validates candidates, and requires independent semantic admission. Exact ambiguity, unknown IDs and stale or revoked approvals fail closed. Both experiments rank only validated single-digit ordinal aliases and abstain without parsing generated text. The CLI fixture supports two exact commands with separate approvals and rejects an approval after state changes.
+5. **Lifecycle:** A portable lifecycle implements warm reuse, idle unload and downgrade on memory pressure or a reported load/runtime failure. It is not wired to native memory-pressure events or the voice/Stop path. The experiment reports model size and loading stages. Linux terminated an earlier full-context run with signal 9; an OS kill cannot be caught as an allocation error. The retry bounded the context to 1,024 tokens and completed both forward passes.
+
+**Linux model evidence:** Intel Xeon, x86-64, 8 logical CPUs. After import, a network namespace denied outbound networking, and `strace -f -e trace=%network` recorded zero network syscalls (including DNS socket attempts) through both evaluations and the multi-step demo. No model action dispatched. The [verification notes](p05-local-verification.md) record the raw VL tokens, development and held-out results, timings, and memory.
+
+**Next:** Qualify a metadata model on a fresh blind split before wiring a model into native desktop and voice sessions. Separately qualify vision and verify preprocessing parity. Wire native memory pressure and cancellation into the session owner and verify on a disconnected reference Mac. Do not start P06 or push P05 before the gates pass.
+
 ## P04 — Local voice and mid-task corrections
 
 1. **Capture:** Added `piplo-audio` and `piplo-speech`. The isolated Mac fixture defaults to hold-to-talk, with opt-in session listening, visible End and Stop controls, idle cutoff, and an on-window microphone indicator. AVFoundation checks permission; CPAL probes the default device's format. A device/format change, overflow, sleep, or loss of key-window focus fails closed rather than silently reconnecting. Physical-device checks remain pending.
