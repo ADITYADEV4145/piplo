@@ -33,10 +33,11 @@ use std::{
 };
 
 const FRAME: usize = realtime::SAMPLE_RATE as usize / 25;
-const HOLD: u64 = 50_000_000;
+const REPLY_HOLD: u64 = 85_000_000;
+const MIC_HOLD: u64 = 5_000_000;
+const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
-const DISCLOSURE: &str =
-    "Start streams audio to OpenAI (up to 25 s). No screen or desktop control.";
+const DISCLOSURE: &str = "Start streams audio to OpenAI. Stop anytime. Idle timeout: 5 minutes.";
 
 thread_local! {
     static PANEL: RefCell<Option<Retained<Panel>>> = const { RefCell::new(None) };
@@ -90,7 +91,6 @@ impl Socket {
         let auth = auth.ok_or("Invalid OpenAI credential.")?;
         request.setValue_forHTTPHeaderField(Some(&auth), &ns_string("Authorization"));
         let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-        config.setTimeoutIntervalForResource(realtime::MAX_SECONDS as f64);
         // SAFETY: This stateless delegate has no thread affinity and uses Foundation's default queue.
         let session = unsafe {
             let delegate: Retained<ConnectionDelegate> =
@@ -187,20 +187,53 @@ struct Run {
     socket: Socket,
     mic: VoiceIo,
     drain: Drain,
-    expires: Instant,
+    activity: realtime::Activity,
+    lease_end: Instant,
+    ledger: Ledger,
+    mic_budget: Reservation,
+    reply_budget: Option<Reservation>,
     last_input: Instant,
     ready: bool,
     processed: bool,
     pcm: Vec<i16>,
     resampler: Resampler,
     wave: Waveform,
-    responses: u8,
     replying: bool,
     interrupted: bool,
     playback: Option<(String, Instant, Instant)>,
     user: String,
     reply: String,
-    _budget: Reservation,
+}
+
+fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str> {
+    ledger
+        .reserve(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 86_400,
+            1,
+            Some(Rate {
+                dated: "2026-12-16",
+                unit: Unit::NanoUsd,
+                input: 1,
+                cached_input: 1,
+                output: 0,
+                image: None,
+                audio_millis: None,
+                minimum: 0,
+            }),
+            Usage {
+                input: amount,
+                ..Usage::default()
+            },
+            Caps {
+                per_task: 100_000_000,
+                daily: 100_000_000,
+            },
+        )
+        .map_err(|_| "Piplo's daily cloud spend cap was reached or unavailable. Microphone off.")
 }
 
 impl Run {
@@ -231,60 +264,41 @@ impl Run {
                 (mic, drain, false)
             }
         };
-        let mut budget = Ledger::open_user()
-            .and_then(|ledger| {
-                ledger.reserve(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                        / 86_400,
-                    1,
-                    Some(Rate {
-                        dated: "2026-12-16",
-                        unit: Unit::NanoUsd,
-                        input: 0,
-                        cached_input: 0,
-                        output: 0,
-                        image: None,
-                        audio_millis: None,
-                        minimum: HOLD,
-                    }),
-                    Usage::default(),
-                    Caps {
-                        per_task: HOLD,
-                        daily: 100_000_000,
-                    },
-                )
-            })
-            .map_err(|_| "Cloud spend cap reached or unavailable; no audio sent.")?;
+        let ledger = Ledger::open_user().map_err(|_| "Cloud spend ledger unavailable.")?;
+        let mic_budget = cloud_hold(&ledger, MIC_HOLD)?;
         let socket = Socket::connect()?;
-        budget.mark_sent();
+        let now = Instant::now();
         Ok(Self {
             socket,
             mic,
             drain,
-            expires: Instant::now() + Duration::from_secs(realtime::MAX_SECONDS),
+            activity: realtime::Activity::new(now),
+            lease_end: now + MIC_LEASE,
+            ledger,
+            mic_budget,
+            reply_budget: None,
             last_input: Instant::now(),
             ready: false,
             processed,
             pcm: Vec::with_capacity(FRAME),
             resampler: Resampler::at_rate(realtime::SAMPLE_RATE),
             wave: Waveform::default(),
-            responses: 0,
             replying: false,
             interrupted: false,
             playback: None,
             user: String::new(),
             reply: String::new(),
-            _budget: budget,
         })
     }
 
     fn tick(&mut self, panel: &ViewState) -> Result<(), &'static str> {
         let now = Instant::now();
-        if now >= self.expires {
-            return Err("Preview time limit reached. Microphone off.");
+        if self.activity.expired(now) {
+            return Err("Ended after five minutes of inactivity. Microphone off.");
+        }
+        if now >= self.lease_end {
+            self.mic_budget = cloud_hold(&self.ledger, MIC_HOLD)?;
+            self.lease_end = now + MIC_LEASE;
         }
         if !self.mic.healthy() || self.drain.overflowed() != 0 {
             return Err("Microphone disconnected or audio overflowed. Microphone off.");
@@ -302,6 +316,8 @@ impl Run {
                     }));
                 }
                 Event::SpeechStarted => {
+                    self.activity.heard(now);
+                    self.mic_budget.mark_sent();
                     eprintln!("Skydive: speech started");
                     self.mic.silence();
                     self.interrupted = self.replying;
@@ -314,8 +330,11 @@ impl Run {
                     self.user.clear();
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
-                Event::Committed if self.responses < realtime::MAX_RESPONSES && !self.replying => {
-                    self.responses += 1;
+                Event::Committed if !self.replying => {
+                    self.activity.heard(now);
+                    let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
+                    budget.mark_sent();
+                    self.reply_budget = Some(budget);
                     self.replying = true;
                     self.interrupted = false;
                     self.reply.clear();
@@ -344,8 +363,12 @@ impl Run {
                 Event::ReplyDelta(text) if !self.interrupted => {
                     update(&mut self.reply, &panel.reply, "Piplo", &text);
                 }
-                Event::ReplyDone => {
+                Event::ReplyDone(cost) => {
                     self.replying = false;
+                    if let (Some(budget), Some(cost)) = (self.reply_budget.take(), cost) {
+                        budget.reconcile(Usage { input: cost, ..Usage::default() })
+                            .map_err(|_| "Realtime usage exceeded the local reservation. Microphone off.")?;
+                    }
                     eprintln!("Skydive: response finished");
                 }
                 Event::Failed => {

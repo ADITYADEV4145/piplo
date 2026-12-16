@@ -2,11 +2,25 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 pub const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const SAMPLE_RATE: u32 = 24_000;
-pub const MAX_SECONDS: u64 = 25;
-pub const MAX_RESPONSES: u8 = 2;
+pub const IDLE: Duration = Duration::from_secs(300);
+
+pub struct Activity(Instant);
+
+impl Activity {
+    pub fn new(now: Instant) -> Self {
+        Self(now)
+    }
+    pub fn heard(&mut self, now: Instant) {
+        self.0 = now;
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.0) >= IDLE
+    }
+}
 
 pub fn configure() -> String {
     json!({
@@ -16,6 +30,8 @@ pub fn configure() -> String {
             "instructions": "You are the Piplo voice preview. Reply briefly. You cannot see the screen or operate the user's computer; do not claim otherwise.",
             "output_modalities": ["audio"],
             "max_output_tokens": 192,
+            "truncation": {"type": "retention_ratio", "retention_ratio": 0.75,
+                "token_limits": {"post_instructions": 1536}},
             "tools": [],
             "audio": {
                 "input": {
@@ -61,7 +77,7 @@ pub enum Event {
     ReplyStarted,
     ReplyAudio(String, Vec<f32>),
     ReplyDelta(String),
-    ReplyDone,
+    ReplyDone(Option<u64>),
     Failed,
 }
 
@@ -103,7 +119,9 @@ pub fn event(raw: &str) -> Event {
             text("delta").map_or(Event::Failed, Event::ReplyDelta)
         }
         Some("response.done") => match value["response"]["status"].as_str() {
-            Some("completed" | "cancelled") => Event::ReplyDone,
+            Some("completed" | "cancelled") => {
+                Event::ReplyDone(usage_cost(&value["response"]["usage"]))
+            }
             _ => Event::Failed,
         },
         Some("error" | "conversation.item.input_audio_transcription.failed") | None => {
@@ -111,6 +129,29 @@ pub fn event(raw: &str) -> Event {
         }
         _ => Event::Ignore,
     }
+}
+
+fn usage_cost(usage: &Value) -> Option<u64> {
+    let cost = |total: u64, details: &Value, rates: [u64; 3]| {
+        let text = details["text_tokens"].as_u64().unwrap_or(0);
+        let audio = details["audio_tokens"].as_u64().unwrap_or(0);
+        let image = details["image_tokens"].as_u64().unwrap_or(0);
+        let other = total.checked_sub(text.checked_add(audio)?.checked_add(image)?)?;
+        text.checked_mul(rates[0])?
+            .checked_add(audio.checked_mul(rates[1])?)?
+            .checked_add(image.checked_mul(rates[2])?)?
+            .checked_add(other.checked_mul(*rates.iter().max()?)?)
+    };
+    cost(
+        usage["input_tokens"].as_u64()?,
+        &usage["input_token_details"],
+        [4000, 32000, 5000],
+    )?
+    .checked_add(cost(
+        usage["output_tokens"].as_u64()?,
+        &usage["output_token_details"],
+        [24000, 64000, 64000],
+    )?)
 }
 
 pub fn stop_word(transcript: &str) -> bool {
@@ -123,6 +164,28 @@ pub fn stop_word(transcript: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_activity_resets_idle_deadline() {
+        let now = Instant::now();
+        let mut activity = Activity::new(now);
+        assert!(!activity.expired(now + IDLE - Duration::from_secs(1)));
+        assert!(activity.expired(now + IDLE));
+        activity.heard(now + Duration::from_secs(60));
+        assert!(!activity.expired(now + IDLE));
+        assert!(activity.expired(now + IDLE + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn completion_prices_modalities_and_rejects_inconsistent_usage() {
+        assert_eq!(
+            event(
+                r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":3,"input_token_details":{"text_tokens":2,"audio_tokens":1},"output_tokens":1,"output_token_details":{"audio_tokens":1}}}}"#
+            ),
+            Event::ReplyDone(Some(104_000))
+        );
+        assert!(usage_cost(&json!({"input_tokens": 1, "input_token_details": {"text_tokens": 2}, "output_tokens": 0})).is_none());
+    }
 
     #[test]
     fn voice_session_has_no_tools_and_requires_explicit_response_creation() {
