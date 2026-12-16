@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "environment": "piplo-fixtures/synthetic",
+  "observations_per_flood": 10000,
+  "warm_up_trials": 3,
+  "measured_trials": 31,
+  "failures": 0,
+  "cold_pipeline": {
+    "text_to_proposal_ns": 1952,
+    "text_to_verified_ns": 2955
+  },
+  "cold_stress": {
+    "flood_ns": 895667,
+    "stop_to_inhibition_ns": 89,
+    "peak_retained_observations": 1,
+    "peak_pending_plans": 1,
+    "peak_pending_approvals": 0,
+    "peak_pending_verifications": 0,
+    "last_revision": 10001,
+    "effects_after_stop": 0
+  },
+  "warm_pipeline": {
+    "text_to_proposal": {"p50_ns": 685, "p95_ns": 1754},
+    "text_to_verified": {"p50_ns": 885, "p95_ns": 2316}
+  },
+  "warm_stress": {
+    "observation_flood": {"p50_ns": 858639, "p95_ns": 941255},
+    "stop_to_inhibition": {"p50_ns": 53, "p95_ns": 224}
+  }
+}
