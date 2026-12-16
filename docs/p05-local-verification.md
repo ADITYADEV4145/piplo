@@ -58,7 +58,7 @@ unshare --user --map-root-user --net /usr/bin/time -v \
   target/release/examples/metadata_eval "$PIPLO_META_ROOT" held
 ```
 
-The pinned Apache-2.0 Qwen3-0.6B revision is `c1899de289a04d12100db370d81485cdf75e47ca`. The installer verifies the original BF16 weights, config and exact local tokenizer (1,514,723,708 bytes total). The adapter uses the pinned non-thinking template suffix with an answer prefix. Both adapters encode digits 0–8 as one-token aliases, checking each against the installed tokenizer rather than assuming the numeric candidate ID itself is one token. Log probabilities are conditional on the allowed choices; the top-two gap is also the full-vocabulary log-probability gap. IDs never come from decoding model text.
+The pinned Apache-2.0 Qwen3-0.6B revision is `c1899de289a04d12100db370d81485cdf75e47ca`. The installer verifies the original BF16 weights, config and exact local tokenizer (1,514,723,708 bytes total). This baseline uses the non-thinking template suffix with an answer prefix. The original probes encoded digits 0–8 as validated single-token aliases. Their log probabilities were conditional on the allowed choices. IDs never came from decoding model text. The larger-model and current vision probes use full titles instead.
 
 On the five-case development split, the initial prompt abstained on every case, missing both expected targets. The revised prompt at a 1.0 margin abstained four times and selected a wrong row on a visual-only request. A 1.4 margin eliminated that wrong selection at the cost of recovering no positives (0 correct selections, 5 abstentions, 0 wrong). The threshold and prompt were frozen before running the six-case held-out split:
 
@@ -72,3 +72,40 @@ On the five-case development split, the initial prompt abstained on every case, 
 | Changed metadata | Abstained; expected December |
 
 Linux CPU: **1/3 expected selections, 5/6 abstentions (3 appropriate), 0 wrong selections**. Cold verification/load: 8,043 ms. First typed decision (abstention) took about 9,030 ms; first correct selection 14,321 ms. Per-case inference (including tracing) ranged 886–1,839 ms; process peak RSS was 3,924,544 KiB. The changed-metadata model case provides a single snapshot; actual stale-revision rejection is tested through the two-step CLI demo. The offline traces contained no network or DNS syscalls. No model-driven effects were executed. Metadata did not qualify and is not wired into the desktop or voice sessions; no physical Mac evidence was collected.
+
+## Full-title qualification
+
+Three examples in the prompt demonstrate a paraphrase, a missing item, and an ambiguous request. For each title and the explicit `None of these` option, the probe scores each continuation token conditioned on the prompt and preceding title tokens, using a full-vocabulary log-softmax, then averages over the title tokens. It does not score EOS. Matching labels tie and cannot select an arbitrary ID. The GGUF probe uses local paths only and is not an app backend or installer.
+
+| Model | GGUF repository revision | Weights | SHA-256 |
+|---|---|---|---|
+| Qwen3-1.7B | `90862c4b9d2787eaed51d12237eafdfe7c5f6077` | `Qwen3-1.7B-Q8_0.gguf` (1,834,426,016 bytes) | `061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a` |
+| Qwen3-4B | `bc640142c66e1fdd12af0bd68f40445458f3869b` | `Qwen3-4B-Q4_K_M.gguf` (2,497,280,256 bytes) | `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5` |
+
+Qwen published both GGUF snapshots under Apache-2.0. The local tokenizer files came from the original model repos, revisions `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` (1.7B) and `1cfa9a7208912126459214e8b04321603b3df60c` (4B); both hash to `aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4`.
+
+```sh
+cargo build --locked --release -p piplo-models --features vision --example gguf_eval
+fixtures=crates/piplo-models/examples
+target/release/examples/gguf_eval "$WEIGHTS" "$TOKENIZER" "$fixtures/title-dev.tsv" calibrate
+unshare --user --map-root-user --net /usr/bin/time -v \
+  strace -f -qq -e trace=%network -e signal=none -o "$HOME/piplo-gguf-network.log" \
+  target/release/examples/gguf_eval "$WEIGHTS" "$TOKENIZER" "$fixtures/title-held.tsv" "$FROZEN_MARGIN"
+```
+
+The 12-case dev and 36-case held-out files are separate. The held-out SHA-256 recorded before scoring was `cadaea1e86705aeb4a2ae70bef509d443b49e9f13a2daa14ff101cc51b77b255`. The dev calibration picks the smallest grid margin with the most correct selections and zero wrong selections. Both models selected 5 of 7 required targets correctly and abstained on all 5 no-match targets; the frozen margins were **2.0** (1.7B) and **3.0** (4B). The predeclared held-out gate requires at least 30 cases, zero wrong selections, and at least 80% recall on cases with an expected target.
+
+| Held-out result (Linux CPU, two traced runs concurrently) | 1.7B Q8_0 | 4B Q4_K_M |
+|---|---:|---:|
+| Correct selections / required targets | 6/20 | 13/20 |
+| Correct paraphrases / 16 | 6/16 | 13/16 |
+| Abstentions (appropriate / missed required targets) | 25 (13 / 12) | 23 (16 / 7) |
+| Wrong selections | 5 | 0 |
+| Cold load | 32,459 ms | 33,310 ms |
+| First typed decision | 42,333 ms | 43,821 ms |
+| Warm latency p50 / p95 | 9,562 / 11,031 ms | 7,720 / 10,099 ms |
+| Process peak RSS | 5,041,384 KiB | 9,431,576 KiB |
+
+Both held-out runs exited 1 for quality, not a runtime error. No network or DNS syscalls were traced and no actions were dispatched. These timings include syscall tracing and CPU contention, and are not Mac performance estimates. Neither GGUF configuration is enabled or wired into desktop or voice. The 4B configuration was safer on this split but recovered only 65% of expected targets.
+
+The full-title Qwen3-VL probe still failed. Mean log probabilities in order `[none, November, December]` were `[-0.240, -5.992, -7.225]` (metadata) and `[-0.326, -6.098, -7.549]` (RGB). Both requests abstained. Cold load was 24,158 ms, time to first typed decision 53,097 ms, RGB inference 40,663 ms, and peak RSS 9,172,176 KiB on Linux. Tracing recorded zero network syscalls. Vision stays disabled.
