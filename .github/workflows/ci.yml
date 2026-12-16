@@ -27,3 +27,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
+      - name: Build and inspect the unsigned macOS bundle
+        if: matrix.os == 'macos-15'
+        run: |
+          target/release/xtask package "$RUNNER_TEMP/piplo-local-rc"
+          cd "$RUNNER_TEMP/piplo-local-rc"
+          shasum -a 256 -c SHA256SUMS
+          ditto -x -k Piplo-unsigned-arm64.zip extracted
+          plutil -lint extracted/Piplo.app/Contents/Info.plist
+          test -x extracted/Piplo.app/Contents/MacOS/piplo-desktop
+          for report in r-dec.txt r-nov.txt r-oct.txt; do
+            cmp "$GITHUB_WORKSPACE/crates/piplo-workflows/fixtures/$report" "extracted/Piplo.app/Contents/Resources/reports/$report"
+          done

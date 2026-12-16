@@ -342,6 +342,13 @@ impl Draft {
 }
 
 pub fn bundled_reports() -> io::Result<Scope> {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(macos) = executable.parent()
+        && macos.ends_with("Contents/MacOS")
+        && let Some(contents) = macos.parent()
+    {
+        return Scope::open(&contents.join("Resources/reports"));
+    }
     Scope::open(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures")
