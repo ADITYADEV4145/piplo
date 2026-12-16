@@ -1,0 +1,406 @@
+//! Serialized admission, receipt tracking and independent verification.
+
+use piplo_actions::{
+    DocumentId, Expected, Filter, FixtureCapability, MAX_AGE, Operation, PROPOSAL_TTL, Proposal,
+    Purpose, Receipt, Retry, Snapshot, Submission,
+};
+use piplo_perception::Scope;
+use std::time::{Duration, Instant};
+
+pub const VERIFY_TIMEOUT: Duration = Duration::from_millis(800);
+pub const SESSION_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_DISPATCHES: u64 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Denial {
+    Canceled,
+    Busy,
+    Scope,
+    Stale,
+    Focus,
+    Permission,
+    Disabled,
+    Changed,
+    Expired,
+    Approval,
+    Unsupported,
+    Limit,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Approval {
+    scope: Scope,
+    nonce: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Staged {
+    Approve,
+    AlreadyObserved(Expected),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Idle,
+    InFlight(Receipt),
+    Verified {
+        receipt: Receipt,
+        observed: Expected,
+        stopped: bool,
+    },
+    RetryAvailable(Receipt),
+    Uncertain(Receipt),
+}
+
+#[derive(Clone, Copy)]
+struct Before {
+    revision: u64,
+    user_epoch: u64,
+    filter: Filter,
+    opened: Option<DocumentId>,
+}
+
+impl From<&Snapshot> for Before {
+    fn from(state: &Snapshot) -> Self {
+        Self {
+            revision: state.revision,
+            user_epoch: state.user_epoch,
+            filter: state.filter,
+            opened: state.opened,
+        }
+    }
+}
+
+struct Pending {
+    proposal: Proposal,
+    before: Before,
+    approval: Option<Approval>,
+}
+
+struct Flight {
+    pending: Pending,
+    receipt: Receipt,
+    deadline: Instant,
+}
+
+struct Undo {
+    restore: Filter,
+    verified: Before,
+}
+
+/// One owner serializes all calls including cancel, takeover, admission and dispatch.
+pub struct Session {
+    scope: Scope,
+    deadline: Instant,
+    canceled: bool,
+    serial: u64,
+    nonce: u64,
+    pending: Option<Pending>,
+    flight: Option<Flight>,
+    undo: Option<Undo>,
+    filter_verified: bool,
+    open_verified: bool,
+    filter_attempts: u8,
+    retry: Option<Before>,
+}
+
+impl Session {
+    pub fn new(scope: Scope, now: Instant) -> Self {
+        Self {
+            scope,
+            deadline: now + SESSION_TIMEOUT,
+            canceled: false,
+            serial: 0,
+            nonce: 0,
+            pending: None,
+            flight: None,
+            undo: None,
+            filter_verified: false,
+            open_verified: false,
+            filter_attempts: 0,
+            retry: None,
+        }
+    }
+
+    pub fn cancel(&mut self) -> Progress {
+        self.canceled = true;
+        self.pending = None;
+        self.retry = None;
+        self.undo = None;
+        self.flight
+            .as_ref()
+            .map_or(Progress::Idle, |flight| Progress::InFlight(flight.receipt))
+    }
+
+    pub fn stage(
+        &mut self,
+        proposal: Proposal,
+        state: &Snapshot,
+        now: Instant,
+    ) -> Result<Staged, Denial> {
+        self.pending = None;
+        self.available(now)?;
+        self.validate(proposal, state, now)?;
+        if proposal.expected.observed(state) {
+            self.mark_observed(proposal.purpose);
+            return Ok(Staged::AlreadyObserved(proposal.expected));
+        }
+        self.pending = Some(Pending {
+            proposal,
+            before: Before::from(state),
+            approval: None,
+        });
+        Ok(Staged::Approve)
+    }
+
+    pub fn undo_proposal(&self, state: &Snapshot, now: Instant) -> Result<Proposal, Denial> {
+        self.available(now)?;
+        let undo = self.undo.as_ref().ok_or(Denial::Unsupported)?;
+        let proposal = Proposal::restore(state, now, undo.restore);
+        self.validate(proposal, state, now)?;
+        Ok(proposal)
+    }
+
+    pub fn approve(&mut self, shown: Proposal, now: Instant) -> Result<Approval, Denial> {
+        self.available(now)?;
+        let pending = self.pending.as_mut().ok_or(Denial::Approval)?;
+        pending.approval = None;
+        if pending.proposal != shown {
+            return Err(Denial::Approval);
+        }
+        if now >= shown.expires {
+            return Err(Denial::Expired);
+        }
+        self.nonce = self.nonce.checked_add(1).ok_or(Denial::Limit)?;
+        let approval = Approval {
+            scope: self.scope,
+            nonce: self.nonce,
+        };
+        pending.approval = Some(approval);
+        Ok(approval)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        token: Approval,
+        capability: &mut impl FixtureCapability,
+        now: Instant,
+    ) -> Result<Receipt, Denial> {
+        self.available(now)?;
+        let pending = self.pending.take().ok_or(Denial::Approval)?;
+        if pending.approval != Some(token) {
+            return Err(Denial::Approval);
+        }
+        let actual = capability.read_state();
+        // The capability and this owner run synchronously; neither pumps input while admitting.
+        let now = now.max(actual.sampled);
+        self.available(now)?;
+        self.validate(pending.proposal, &actual, now)?;
+        if !unchanged(pending.before, &actual) {
+            return Err(Denial::Changed);
+        }
+        self.serial += 1;
+        let receipt = Receipt {
+            serial: self.serial,
+            purpose: pending.proposal.purpose,
+        };
+        if receipt.purpose == Purpose::FilterReports {
+            self.filter_attempts += 1;
+            self.retry = None;
+        }
+        match capability.submit(pending.proposal.operation, receipt) {
+            Submission::Submitted => {
+                self.flight = Some(Flight {
+                    pending,
+                    receipt,
+                    deadline: (now + VERIFY_TIMEOUT).min(self.deadline),
+                });
+                Ok(receipt)
+            }
+            Submission::Rejected => {
+                self.cancel();
+                Err(Denial::Rejected)
+            }
+        }
+    }
+
+    pub fn poll(&mut self, capability: &impl FixtureCapability, now: Instant) -> Progress {
+        let Some(flight) = self.flight.take() else {
+            return Progress::Idle;
+        };
+        let state = capability.read_state();
+        let now = now.max(state.sampled);
+        let before = flight.pending.before;
+        let proposal = flight.pending.proposal;
+        if self.check_state(&state, now).is_err()
+            || state.user_epoch != before.user_epoch
+            || state.revision < before.revision
+        {
+            self.cancel();
+            return Progress::Uncertain(flight.receipt);
+        }
+        let postcondition = proposal.expected.observed(&state)
+            && match proposal.expected {
+                Expected::Filter(_) => state.opened == before.opened,
+                Expected::Document(id) => {
+                    state.filter == Filter::December && state.latest_draft() == Ok(id)
+                }
+            };
+        if state.revision > before.revision && postcondition {
+            if !self.canceled {
+                self.mark_observed(proposal.purpose);
+                match proposal.purpose {
+                    Purpose::FilterReports => {
+                        self.undo = Some(Undo {
+                            restore: before.filter,
+                            verified: Before::from(&state),
+                        })
+                    }
+                    Purpose::OpenLatestDraft => {
+                        if let Some(undo) = self.undo.as_mut()
+                            && undo.verified.revision == before.revision
+                        {
+                            undo.verified = Before::from(&state);
+                        }
+                    }
+                    Purpose::RestoreFilter => self.undo = None,
+                }
+            }
+            return Progress::Verified {
+                receipt: flight.receipt,
+                observed: proposal.expected,
+                stopped: self.canceled,
+            };
+        }
+        if now < flight.deadline {
+            let receipt = flight.receipt;
+            self.flight = Some(flight);
+            return Progress::InFlight(receipt);
+        }
+        if !self.canceled
+            && now < self.deadline
+            && proposal.retry == Retry::OnceIfUnchanged
+            && self.filter_attempts == 1
+            && unchanged(before, &state)
+        {
+            self.retry = Some(before);
+            return Progress::RetryAvailable(flight.receipt);
+        }
+        self.cancel();
+        Progress::Uncertain(flight.receipt)
+    }
+
+    fn available(&self, now: Instant) -> Result<(), Denial> {
+        if self.canceled {
+            return Err(Denial::Canceled);
+        }
+        if self.flight.is_some() {
+            return Err(Denial::Busy);
+        }
+        if self.serial >= MAX_DISPATCHES {
+            return Err(Denial::Limit);
+        }
+        if now >= self.deadline {
+            return Err(Denial::Expired);
+        }
+        Ok(())
+    }
+
+    fn check_state(&self, state: &Snapshot, now: Instant) -> Result<(), Denial> {
+        if self.scope != state.scope {
+            return Err(Denial::Scope);
+        }
+        if !state.authorized {
+            return Err(Denial::Permission);
+        }
+        if !state.focused {
+            return Err(Denial::Focus);
+        }
+        if now
+            .checked_duration_since(state.sampled)
+            .is_none_or(|age| age > MAX_AGE)
+        {
+            return Err(Denial::Stale);
+        }
+        Ok(())
+    }
+
+    fn validate(&self, proposal: Proposal, state: &Snapshot, now: Instant) -> Result<(), Denial> {
+        self.check_state(state, now)?;
+        if proposal.scope != self.scope {
+            return Err(Denial::Scope);
+        }
+        if proposal.revision != state.revision {
+            return Err(Denial::Stale);
+        }
+        if now >= proposal.expires || proposal.expires > now + PROPOSAL_TTL {
+            return Err(Denial::Expired);
+        }
+        match (
+            proposal.purpose,
+            proposal.operation,
+            proposal.expected,
+            proposal.retry,
+        ) {
+            (
+                Purpose::FilterReports,
+                Operation::SetFilter(Filter::December),
+                Expected::Filter(Filter::December),
+                Retry::OnceIfUnchanged,
+            ) if !self.filter_verified
+                && (self.filter_attempts == 0
+                    || self.retry.is_some_and(|before| unchanged(before, state))) =>
+            {
+                if !state.filter_enabled {
+                    return Err(Denial::Disabled);
+                }
+            }
+            (
+                Purpose::OpenLatestDraft,
+                Operation::OpenDraft(doc),
+                Expected::Document(wanted),
+                Retry::Never,
+            ) if doc == wanted
+                && self.filter_verified
+                && !self.open_verified
+                && state.filter == Filter::December =>
+            {
+                if state.latest_draft() != Ok(doc) {
+                    return Err(Denial::Changed);
+                }
+            }
+            (
+                Purpose::RestoreFilter,
+                Operation::SetFilter(filter),
+                Expected::Filter(wanted),
+                Retry::Never,
+            ) if filter == wanted
+                && self.undo.as_ref().is_some_and(|undo| {
+                    undo.restore == filter && unchanged(undo.verified, state)
+                }) =>
+            {
+                if !state.filter_enabled {
+                    return Err(Denial::Disabled);
+                }
+            }
+            _ => return Err(Denial::Unsupported),
+        }
+        Ok(())
+    }
+
+    fn mark_observed(&mut self, purpose: Purpose) {
+        match purpose {
+            Purpose::FilterReports => self.filter_verified = true,
+            Purpose::OpenLatestDraft => self.open_verified = true,
+            Purpose::RestoreFilter => self.undo = None,
+        }
+    }
+}
+
+fn unchanged(before: Before, state: &Snapshot) -> bool {
+    before.revision == state.revision
+        && before.user_epoch == state.user_epoch
+        && before.filter == state.filter
+        && before.opened == state.opened
+}

@@ -7,6 +7,7 @@ members = [
     "crates/piplo-fixtures",
     "crates/piplo-macos",
     "crates/piplo-perception",
+    "crates/piplo-policy",
     "crates/piplo-runtime",
 ]
 resolver = "3"

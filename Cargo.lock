@@ -275,6 +275,14 @@ name = "piplo-perception"
 version = "0.1.0"
 
 [[package]]
+name = "piplo-policy"
+version = "0.1.0"
+dependencies = [
+ "piplo-actions",
+ "piplo-perception",
+]
+
+[[package]]
 name = "piplo-runtime"
 version = "0.1.0"
 dependencies = [
