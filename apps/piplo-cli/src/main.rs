@@ -30,6 +30,10 @@ fn run() -> io::Result<()> {
         [command] if command == "offline" => offline::run(io::stdin().lock(), &mut output),
         [command] if command == "profiles" => cloud::run(&mut output),
         [command] if command == "cloud-eval" => cloud_eval::run(&mut output),
+        #[cfg(feature = "local-model")]
+        [command, flag, root] if command == "cloud-eval" && flag == "--local-model" => {
+            cloud_eval::run_local(&mut output, std::path::Path::new(root))
+        }
         [command, path] if command == "replay" => {
             replay::run(BufReader::new(File::open(path)?), &mut output)
         }

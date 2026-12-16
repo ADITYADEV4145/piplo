@@ -142,6 +142,84 @@ pub fn run(mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local-model")]
+pub fn run_local(mut output: impl Write, root: &std::path::Path) -> io::Result<()> {
+    use piplo_models::{
+        DecisionInput,
+        quantized_metadata::{QUALIFIED_MARGIN, QuantizedMetadata},
+    };
+    let time_budget = || Budget {
+        deadline: Instant::now() + Duration::from_secs(120),
+        cancellation: Default::default(),
+    };
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let start = Instant::now();
+    let model = QuantizedMetadata::load_installed(root, system.total_memory(), &time_budget())
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let load_ns = start.elapsed().as_nanos();
+    run(&mut output)?;
+    for (task, (request, expected, _)) in CASES.iter().copied().enumerate() {
+        let mut fixture = Fixture::default();
+        let mut planner = Planner::default();
+        let rows = fixture.candidates();
+        let snap = fixture.snapshot(&rows);
+        let verify = |id| rows.iter().any(|row| row.id == id);
+        let budget = time_budget();
+        let start = Instant::now();
+        let mut result = planner.propose(request, &snap, &budget, None, None, verify);
+        let local_ns = start.elapsed().as_nanos();
+        let mut model_ns = 0;
+        let mut admission_ns = 0;
+        if result == ResultState::DeterministicLimit {
+            let start = Instant::now();
+            let input = DecisionInput {
+                request,
+                candidates: &rows,
+            };
+            let decision = model
+                .score(&input, &budget)
+                .and_then(|scores| QuantizedMetadata::select(&input, &scores, QUALIFIED_MARGIN))
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            model_ns = start.elapsed().as_nanos();
+            let start = Instant::now();
+            result = planner.propose(
+                request,
+                &snap,
+                &budget,
+                Some(&mut Selected(decision)),
+                None,
+                verify,
+            );
+            admission_ns = start.elapsed().as_nanos();
+        }
+        let start = Instant::now();
+        let actual = if let ResultState::Proposal(proposal) = result {
+            planner
+                .admit(proposal, &snap, &budget, verify)
+                .and_then(|step| {
+                    fixture
+                        .dispatch_and_read_back(step.expected)
+                        .then_some(step.expected)
+                })
+        } else {
+            None
+        };
+        writeln!(
+            output,
+            "{}",
+            json!({
+                "mode":"offline-qwen3-4b", "task":task, "synthetic_provider_replay":false,
+                "model_load_ns":if task == 0 {load_ns} else {0},
+                "local_ns":local_ns, "model_ns":model_ns, "admission_ns":admission_ns,
+                "readback_ns":start.elapsed().as_nanos(), "requests":0, "bytes":0,
+                "fixture_spend":0,"verified_outcome":format!("{actual:?}"),"matches_label":actual == expected
+            })
+        )?;
+    }
+    Ok(())
+}
+
 fn response(provider: Provider, label: &str) -> String {
     match provider {
         Provider::LunaFixture => json!({

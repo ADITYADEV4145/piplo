@@ -5162,6 +5162,7 @@ dependencies = [
  "piplo-providers",
  "piplo-runtime",
  "serde_json",
+ "sysinfo",
 ]
 
 [[package]]
