@@ -93,6 +93,10 @@ pub(crate) fn run(destination: &Path) -> io::Result<()> {
     let resources = contents.join("Resources/reports");
     fs::create_dir_all(&executable)?;
     fs::create_dir_all(&resources)?;
+    fs::copy(
+        root.join("THIRD-PARTY-NOTICES.md"),
+        contents.join("Resources/THIRD-PARTY-NOTICES.md"),
+    )?;
     fs::copy(binary, executable.join("piplo-desktop"))?;
     for report in REPORTS {
         fs::copy(

@@ -36,6 +36,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
+      - name: Verify generated third-party notices
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          target/release/xtask notices > "$RUNNER_TEMP/third-party-notices.md"
+          cmp THIRD-PARTY-NOTICES.md "$RUNNER_TEMP/third-party-notices.md"
       - name: Build and inspect the unsigned macOS bundle
         if: matrix.os == 'macos-15'
         run: |
@@ -48,3 +53,4 @@ jobs:
           for report in r-dec.txt r-nov.txt r-oct.txt; do
             cmp "$GITHUB_WORKSPACE/crates/piplo-workflows/fixtures/$report" "extracted/Piplo.app/Contents/Resources/reports/$report"
           done
+          cmp "$GITHUB_WORKSPACE/THIRD-PARTY-NOTICES.md" extracted/Piplo.app/Contents/Resources/THIRD-PARTY-NOTICES.md
