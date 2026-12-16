@@ -33,7 +33,7 @@ cargo run --release --locked -p xtask -- bundle-test \
   "$HOME/Piplo-local-rc/extracted/Piplo.app" "$HOME/Piplo-lifecycle-test"
 ```
 
-Choose a new destination each time. Outputs are `Piplo.app`, `Piplo-unsigned-arm64.zip`, `SHA256SUMS` and `build.txt` (version, commit, dirty status and signing state). The packager uses Apple's `lipo`, `plutil`, `ditto` and the system `shasum`. The bundle includes synthetic report files, not weights, models, secrets or a CLI installer. Drafts that link to reports inside the app need that bundle to stay in place.
+Choose a new destination each time. Outputs are `Piplo.app`, `Piplo-unsigned-arm64.zip`, `SHA256SUMS` and `build.txt` (version, commit, dirty status and signing state). The packager uses Apple's `lipo`, `plutil`, `ditto` and the system `shasum`. The bundle includes both Piplo license texts, the third-party notices and synthetic reports, but no weights, models, secrets or CLI installer. Drafts that link to reports inside the app need that bundle to stay in place.
 
 In a clean Mac account, place the verified extracted bundle in the account's Applications folder and launch it normally. Verify the menu bar appears; use Ask and Stop without granting capture permissions. Use the bundled executable with `--report-demo` and a disposable output directory to check links and Undo. For upgrades, keep a backup of the previous bundle and test copies of the spend ledger and Teach database. Check that existing data reopens and that old drafts still point to accessible sources. No migration between distinct installed release versions has been verified.
 

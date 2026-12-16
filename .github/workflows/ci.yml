@@ -53,7 +53,9 @@ jobs:
           for report in r-dec.txt r-nov.txt r-oct.txt; do
             cmp "$GITHUB_WORKSPACE/crates/piplo-workflows/fixtures/$report" "extracted/Piplo.app/Contents/Resources/reports/$report"
           done
-          cmp "$GITHUB_WORKSPACE/THIRD-PARTY-NOTICES.md" extracted/Piplo.app/Contents/Resources/THIRD-PARTY-NOTICES.md
+          for notice in LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md; do
+            cmp "$GITHUB_WORKSPACE/$notice" "extracted/Piplo.app/Contents/Resources/$notice"
+          done
       - name: Run headless bundle lifecycle smoke test
         if: matrix.os == 'macos-15'
         run: target/release/xtask bundle-test "$RUNNER_TEMP/piplo-local-rc/extracted/Piplo.app" "$RUNNER_TEMP/piplo-lifecycle"
