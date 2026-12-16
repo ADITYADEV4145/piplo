@@ -24,6 +24,7 @@ impl Credentials for Keychain {
             let account = match provider {
                 Provider::Jev => "jev",
                 Provider::OpenAi => "openai",
+                Provider::LunaFixture => return Err(Error::CredentialUnavailable),
             };
             return security_framework::passwords::get_generic_password(
                 "org.piplo.inference",
@@ -98,6 +99,7 @@ impl Transport {
         match provider {
             Provider::Jev => protocol::jev(body.as_slice()),
             Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
+            Provider::LunaFixture => Err(Error::Unavailable),
         }
     }
 }

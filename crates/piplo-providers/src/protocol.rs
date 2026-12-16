@@ -12,6 +12,7 @@ pub(crate) const MAX_OUTPUT: u64 = 256;
 pub enum Provider {
     Jev,
     OpenAi,
+    LunaFixture,
 }
 
 impl Provider {
@@ -19,6 +20,7 @@ impl Provider {
         match self {
             Self::Jev => "https://thejevai.com/v1/systemone",
             Self::OpenAi => "https://api.openai.com/v1/responses",
+            Self::LunaFixture => "https://api.openai.com/v1/decisions",
         }
     }
 
@@ -26,6 +28,7 @@ impl Provider {
         match self {
             Self::Jev => "typesafe/jev-1.14",
             Self::OpenAi => "gpt-5.4-2026-03-05",
+            Self::LunaFixture => "gpt-6-luna",
         }
     }
 }
@@ -90,7 +93,14 @@ impl Fields {
                     "target": {"type": "choice", "instructions": INSTRUCTIONS, "criteria": choices}
                 }
             }),
-            Provider::Jev => return Err(Error::InvalidInput),
+            Provider::LunaFixture if self.image.is_none() => json!({
+                "model": provider.model(), "input": self.request,
+                "questions": [{"type":"choice","name":"target","instructions":INSTRUCTIONS,
+                    "choices":choices.iter().map(|(value, description)| json!({
+                        "value":value,"description":description
+                    })).collect::<Vec<_>>()}]
+            }),
+            Provider::Jev | Provider::LunaFixture => return Err(Error::InvalidInput),
             Provider::OpenAi => {
                 let mut content = vec![json!({"type":"input_text", "text":json!({
                     "request":self.request, "candidates":choices
@@ -133,6 +143,28 @@ pub(crate) struct Reply {
     pub choice: Result<String, Error>,
     pub usage: Option<Usage>,
     pub credits: Option<u64>,
+}
+
+pub(crate) fn luna(body: &[u8]) -> Result<Reply, Error> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| Error::InvalidResponse)?;
+    let answers = value["answers"].as_array().ok_or(Error::InvalidResponse)?;
+    let [answer] = answers.as_slice() else {
+        return Err(Error::InvalidResponse);
+    };
+    if answer["type"] != "choice"
+        || answer["name"] != "target"
+        || value["model"] != Provider::LunaFixture.model()
+    {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(Reply {
+        choice: answer["choice"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::InvalidResponse),
+        usage: usage(&value["usage"]),
+        credits: None,
+    })
 }
 
 pub(crate) fn jev(body: impl BufRead) -> Result<Reply, Error> {

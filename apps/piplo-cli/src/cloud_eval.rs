@@ -32,6 +32,7 @@ pub fn run(mut output: impl Write) -> io::Result<()> {
         ("offline", Profile::Offline, Provider::OpenAi),
         ("direct-cloud", Profile::Cloud, Provider::OpenAi),
         ("hybrid", Profile::Hybrid, Provider::Jev),
+        ("luna-decisions", Profile::Cloud, Provider::LunaFixture),
     ] {
         let ledger = Ledger::default();
         let client = Client::new(Keychain, ledger.clone());
@@ -143,6 +144,13 @@ pub fn run(mut output: impl Write) -> io::Result<()> {
 
 fn response(provider: Provider, label: &str) -> String {
     match provider {
+        Provider::LunaFixture => json!({
+            "model":"gpt-6-luna",
+            "answers":[{"type":"choice","name":"target","choice":label,"confidence":1.0,"probabilities":[{"value":label,"probability":1.0}]}],
+            "usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110,
+                "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+                "output_tokens_details":{"reasoning_tokens":0}}
+        }).to_string(),
         Provider::Jev => json!({"code":0,"data":{"creditsUsed":1,"result":{
             "answers":{"target":{"type":"choice","choice":label}},
             "usage":{"input_tokens":100,"output_tokens":10}
@@ -173,7 +181,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.len(), 20);
         assert!(
             rows[..8]
                 .iter()
@@ -182,5 +190,6 @@ mod tests {
         assert!(rows[8..].iter().all(|row| row["matches_label"] == true));
         assert_eq!(rows[9]["fixture_spend"], 400_000);
         assert_eq!(rows[13]["fixture_spend"], 1_000_000);
+        assert_eq!(rows[17]["fixture_spend"], 15_000);
     }
 }

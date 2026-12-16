@@ -111,6 +111,16 @@ impl Preview {
         let rate = match self.provider {
             Provider::Jev => JEV,
             Provider::OpenAi => OPENAI,
+            Provider::LunaFixture => Rate {
+                dated: "2026-11-18",
+                unit: Unit::NanoUsd,
+                input: 100,
+                cached_input: 10,
+                output: 500,
+                image: None,
+                audio_millis: None,
+                minimum: 0,
+            },
         };
         let images = u64::from(self.fields.image.is_some());
         let input = self.wire.len() as u64 + 4096 + images * 4096;
@@ -230,6 +240,9 @@ impl<C: Credentials> Client<C> {
         caps: Caps,
         timeout: Duration,
     ) -> Result<Decision, RequestError> {
+        if preview.provider == Provider::LunaFixture {
+            return Err(Error::Unavailable.into());
+        }
         self.call_with(
             preview,
             day,
@@ -265,6 +278,7 @@ impl<C: Credentials> Client<C> {
             |provider, _, budget, _| match provider {
                 Provider::Jev => crate::protocol::jev(response),
                 Provider::OpenAi => crate::protocol::openai(response, || check(budget)),
+                Provider::LunaFixture => crate::protocol::luna(response),
             },
         )
     }
@@ -302,7 +316,7 @@ impl<C: Credentials> Client<C> {
                 if let Some(credits) = reply.credits.filter(|_| preview.provider == Provider::Jev) {
                     reservation.reconcile_credits(credits)?;
                 } else if let Some(usage) =
-                    reply.usage.filter(|_| preview.provider == Provider::OpenAi)
+                    reply.usage.filter(|_| preview.provider != Provider::Jev)
                 {
                     reservation.reconcile(usage)?;
                 }
