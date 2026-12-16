@@ -46,3 +46,9 @@ cargo run --release --locked -p piplo-cli -- bench
 | Stop reducer call → inhibition | 53 | 224 |
 
 All trials succeeded; any failed check aborts the benchmark with a nonzero exit, rather than silently dropping a sample. Each flood retained only the latest observation (revision 10,001), one logical plan while the worker was blocked, zero pending approvals/verifications, and produced zero effects after Stop. Do not extrapolate this evidence to a Mac, audio, model, rendering, or real application performance.
+
+## P01 diagnostic timing
+
+**Diagnostics** reports p95 from the Ask callback to the first view-bound `CADisplayLink` callback after the panel has been laid out and ordered front. It is a software timing proxy, not proof that the panel reached the display or that physical input was captured at the source. For 750 ms after Ask, it also samples frame intervals against the previous link callback's advertised next timestamp, rather than assuming a 60 Hz refresh rate. Gaps are estimated from skipped callback intervals; they are not dropped-composited-frame measurements. Both sample histories retain the latest 120 values, with no per-frame persistence or idle sampling.
+
+No native timing values were collected in P01's Linux environment or on CI. Use the [real-Mac checklist](p01-mac-verification.md) to measure warm shortcut response, frame misses, and Stop during a held worker.

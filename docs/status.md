@@ -1,5 +1,17 @@
 # Phase status
 
+## P01 — Native companion and interruption
+
+**Implemented:** `cargo run -p piplo-desktop` builds a macOS-only menu-bar companion. The objc2/AppKit pill uses native text and buttons, system text styles, Core Animation transforms, an accessible Demo state, and separate click-through synthetic highlights. It exposes Ask, disabled Guide with an explanation, Stop, Settings, Diagnostics, and Quit. Ask shortcuts are remappable presets with conflict detection; Stop is available in the panel, in the menu, via Escape, and via a global shortcut when registration succeeds. The held-worker diagnostic allows a new command to complete before the obsolete reply returns.
+
+**Portable evidence:** The 15 P00 regressions passed before the change. On Ubuntu 22.04.5 LTS x86_64 and Rust 1.94.1, the workspace passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (20 tests), `cargo build --workspace --release --locked`, and `git diff --check`. Desktop launch on Linux reported macOS was required and pointed to the P00 CLI. The controller tests cover preview/verification, stop/reopen with a held job, obsolete replies, timeout, shutdown, and refresh-aware frame statistics.
+
+**Native build/test evidence:** `MACOSX_DEPLOYMENT_TARGET=14.0 cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings` passed on Linux as a cross-target type/lint check, not a linked build. The [GitHub Actions workflow](../.github/workflows/ci.yml) runs native tests (including panel geometry and shortcut definitions) and links a release build on the Apple Silicon `macos-15` runner with deployment target 14.0. See the commit checks for hosted results.
+
+**Pending real-Mac evidence:** the 100-cycle, keyboard-only, focus restoration, fullscreen Spaces, multiple displays, theme/accessibility, sleep/lock and held-planner checks; shortcut-to-visible p95, missed displayed frames, physical Stop timing, and screenshots. The GUI was not visually verified. See the [runnable Mac verification checklist](p01-mac-verification.md). There is no capture, microphone, live provider, or privileged action to test in P01.
+
+**Next entry point:** P02 — Live desktop perception and Guide mode. Review pending P01 evidence and rerun relevant regressions. Preserve the main-thread direct Stop path and separate the click-through presentation from live perception.
+
 ## P00 — Foundation and working vertical slice
 
 **Implemented:** portable Rust workspace, deterministic session reducer with scoped approval and verification, bounded latest-only observations, generation invalidation, synthetic desktop and held-worker scenarios, JSONL replay, release benchmark, terminal demo and CI configuration. See [architecture](architecture.md) for attachment points and [benchmarks](benchmarks.md) for the baseline.

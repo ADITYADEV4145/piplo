@@ -2,6 +2,18 @@
 
 Piplo is a Rust desktop companion in development, targeting Apple Silicon macOS 14+ with portable session logic and an offline-first design.
 
+## Try the Mac companion
+
+On Apple Silicon macOS 14 or later:
+
+```sh
+cargo run -p piplo-desktop
+```
+
+Choose **Piplo → Ask…** in the menu bar or press **Control–Shift–Space**. Type `Find the December report` and press Return. The proposal appears with an outline in a separate synthetic desktop window. Choose **Verify** (Command–Return) to approve the mock highlight and verify the fixture result, or **Stop** (Escape) to discard it. The menu's **Settings** submenu shows available Ask shortcuts and the global Stop status; **Diagnostics** can hold a planner reply for 10 seconds.
+
+The companion is a labeled offline demo. It doesn't inspect or change any other app, use the microphone, or request Accessibility or Screen Recording access. See the [P01 verification checklist](docs/p01-mac-verification.md).
+
 ## Try the offline demo
 
 ```sh

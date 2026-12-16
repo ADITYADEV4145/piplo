@@ -1,4 +1,4 @@
-# Architecture — P00
+# Architecture
 
 Piplo lives in one process. P00 uses only a synthetic desktop and a deterministic report matcher; it does not interact with macOS or call a model.
 
@@ -50,4 +50,12 @@ Any active state (`Listening`, `Resolving`, `Paused`, `AwaitingApproval`, `Actin
 - **Evidence is separate.** A preview renders the proposed bounds and makes no changes. Sink acceptance produces an `EffectReceipt`. Only a matching readback under the same active receipt can produce a verified `Outcome`. Timeout, cancel and mismatch are not success; a receipt already recorded is retained until the next turn.
 - **Time and diagnostics are explicit.** Resolution/clarification/approval time out after 5,000 ms; verification after dispatch times out after 1,000 ms. The owner may call `tick` to expire passive work. Replay drives virtual monotonic time and streams reason codes, observation age, queue depth and cancel time. The fake terminal demo advances virtual time with commands rather than timing the user's typing. No raw desktop, clipboard or microphone data is obtained or persisted.
 
-P01 should keep this ownership model in the native UI and use one bounded planner adapter, with a reliable local Stop path. It must not synchronously wait for the planner on the UI thread.
+## P01 — Native companion
+
+`apps/piplo-desktop` enters `piplo-macos` on the main thread. The AppKit controller owns the reducer, panel, status item, fixture sink, and input hooks. AppKit callbacks never wait on a planner. The foreground fixture matcher is an in-process, bounded title lookup; a single separate diagnostic worker holds at most one delayed job and one reply. The owner polls that slot only while the worker is outstanding. A new Ask can resolve a fixture command while the delayed lane is occupied. The 5-second resolution timeout is preserved; the 10-second reply exercises obsolete-generation rejection after cancel or timeout. The immutable fixture preview uses simulated time while awaiting human approval; it is not live desktop evidence.
+
+The compact panel floats without activating Piplo. Only explicit Ask uses the panel as the key window. Stop cancels the reducer before changing the UI; it hides the panel and annotation and releases typing focus before rendering the non-key compact state. If Piplo became the active app, it requests restoration only for a still-running previous app, and never overrides a different app that has already taken focus. The click-through annotation and sample card use separate passive windows; the outline never marks unrelated real apps. The panel clamps to the invocation display's visible safe frame and re-evaluates that geometry on display changes.
+
+Carbon registers discrete, exclusive shortcuts rather than intercepting keys; AppKit handles Escape in the panel. If remapping conflicts, the previous working registration remains available. Sleep, screen sleep and inactive user-session notifications cancel and hide the UI; a supplemental distributed screen-lock notification is best-effort and needs device validation. P01 has no privileged integration or permission lease to revoke. Quit removes the status item, unregisters shortcuts and observers, invalidates timers and signals worker shutdown; an outstanding worker is joined after the run loop returns.
+
+Dependencies are pinned in `Cargo.lock`; only the macOS target builds the objc2 AppKit/Foundation/QuartzCore bindings. The Objective-C selectors and Carbon ABI are contained in the native modules with documented lifetime and threading assumptions. Native compilation and test jobs are distinct from actual device validation.
