@@ -3,6 +3,8 @@ mod choices;
 pub mod lifecycle;
 #[cfg(feature = "vision")]
 pub mod metadata;
+#[cfg(feature = "vision")]
+pub mod quantized_metadata;
 pub mod store;
 #[cfg(feature = "vision")]
 pub mod vision;

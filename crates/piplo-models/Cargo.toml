@@ -36,5 +36,9 @@ required-features = ["vision"]
 name = "metadata_eval"
 required-features = ["vision"]
 
+[[example]]
+name = "gguf_eval"
+required-features = ["vision"]
+
 [lints]
 workspace = true
