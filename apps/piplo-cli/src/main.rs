@@ -30,7 +30,9 @@ fn run() -> io::Result<()> {
         [command] if command == "offline" => offline::run(io::stdin().lock(), &mut output),
         [command] if command == "profiles" => cloud::run(&mut output),
         [command] if command == "report-demo" => workflows::demo(io::stdin().lock(), &mut output),
-        [command, arguments @ ..] if command == "teach" => workflows::teach(arguments, &mut output),
+        [command, arguments @ ..] if command == "teach" => {
+            workflows::teach(arguments, io::stdin().lock(), &mut output)
+        }
         [command] if command == "cloud-eval" => cloud_eval::run(&mut output),
         #[cfg(feature = "local-model")]
         [command, flag, root] if command == "cloud-eval" && flag == "--local-model" => {

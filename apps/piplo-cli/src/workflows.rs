@@ -84,7 +84,7 @@ pub fn demo(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-pub fn teach(args: &[OsString], mut writer: impl Write) -> io::Result<()> {
+pub fn teach(args: &[OsString], mut input: impl BufRead, mut writer: impl Write) -> io::Result<()> {
     let help = || {
         io::Error::other(
             "Experimental Teach: teach STORE review|save|edit|dry-run|replay NAME SOURCE OUTPUT FILE FILE... [--focused] [--table]; teach STORE delete NAME",
@@ -153,13 +153,36 @@ pub fn teach(args: &[OsString], mut writer: impl Write) -> io::Result<()> {
             let (version, workflow) = store
                 .load(name)?
                 .ok_or_else(|| io::Error::other("no named workflow"))?;
-            let draft = workflow.dry_run(&source, &output, &paired)?;
+            let mut draft = workflow.dry_run(&source, &output, &paired)?;
             writeln!(
                 writer,
                 "Version {version} · requires fresh approval · no report written\nOutput: {}\n{}",
                 draft.destination(&output).display(),
                 draft.diff()
             )?;
+            if action == "replay" {
+                writeln!(
+                    writer,
+                    "Type approve to publish this draft, or stop to cancel."
+                )?;
+                writer.flush()?;
+                let mut command = String::new();
+                input.read_line(&mut command)?;
+                if command.trim() != "approve" {
+                    writeln!(writer, "Stopped. No report written.")?;
+                    return Ok(());
+                }
+                if store.load(name)? != Some((version, workflow)) {
+                    return Err(io::Error::other("workflow changed; review a fresh replay"));
+                }
+                let receipt = draft.publish(&source, &output, &AtomicBool::new(false))?;
+                writeln!(
+                    writer,
+                    "Verified {} ({} bytes).",
+                    receipt.path.display(),
+                    receipt.bytes
+                )?;
+            }
         }
         _ => return Err(help()),
     }
@@ -169,6 +192,39 @@ pub fn teach(args: &[OsString], mut writer: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teach_replay_previews_then_requires_fresh_approval_for_one_write() {
+        let root = fixture().unwrap();
+        let destination = root.path().join("drafts");
+        let mut args = vec![
+            root.path().join("teach.sqlite3").into_os_string(),
+            "save".into(),
+            "monthly".into(),
+            root.path().into(),
+            destination.clone().into_os_string(),
+            "r-nov.txt".into(),
+            "r-dec.txt".into(),
+        ];
+        teach(&args, io::empty(), io::sink()).unwrap();
+        args[1] = "replay".into();
+        teach(&args, "stop\n".as_bytes(), io::sink()).unwrap();
+        teach(&args, io::empty(), io::sink()).unwrap();
+        args[1] = "dry-run".into();
+        teach(&args, "approve\n".as_bytes(), io::sink()).unwrap();
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        args[1] = "replay".into();
+        let mut output = Vec::new();
+        teach(&args, "approve\napprove\n".as_bytes(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches("Verified ").count(), 1);
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+        assert!(
+            std::fs::read_to_string(destination.join("summary.md"))
+                .unwrap()
+                .contains("98.7 %")
+        );
+    }
 
     #[test]
     fn hero_corrections_and_stop_do_not_publish_stale_drafts() {

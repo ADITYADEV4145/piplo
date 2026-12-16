@@ -125,6 +125,7 @@ pub struct Comparison {
     pub latest: Report,
     focused: bool,
     table: bool,
+    pub(crate) candidates: Vec<String>,
 }
 
 impl Comparison {
@@ -133,6 +134,8 @@ impl Comparison {
         if reports.windows(2).any(|pair| pair[0].date == pair[1].date) {
             return Err(invalid());
         }
+        let mut candidates: Vec<_> = reports.iter().map(|report| report.source.clone()).collect();
+        candidates.sort_unstable();
         let latest = reports.pop().ok_or_else(invalid)?;
         let previous = reports.pop().ok_or_else(invalid)?;
         Ok(Self {
@@ -140,6 +143,7 @@ impl Comparison {
             latest,
             focused: false,
             table: false,
+            candidates,
         })
     }
 

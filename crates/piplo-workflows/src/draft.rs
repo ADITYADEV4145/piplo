@@ -190,12 +190,6 @@ impl Draft {
         if source.identity()? != self.source_id || output.identity()? != self.output_id {
             return Err(io::Error::other("approved source or output scope changed"));
         }
-        for expected in [&self.comparison.previous, &self.comparison.latest] {
-            let fresh = Report::parse(expected.source.clone(), &source.read(&expected.source)?)?;
-            if &fresh != expected {
-                return Err(io::Error::other("report changed; prepare a fresh draft"));
-            }
-        }
         rustix::fs::flock(&output.directory, FlockOperation::NonBlockingLockExclusive)?;
         let result = (|| {
             check()?;
@@ -214,6 +208,30 @@ impl Draft {
             let result = (|| {
                 file.write_all(self.body.as_bytes())?;
                 file.sync_all()?;
+                let names: Vec<_> = self
+                    .comparison
+                    .candidates
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let fresh = source.compare(&names)?;
+                if fresh.previous != self.comparison.previous
+                    || fresh.latest != self.comparison.latest
+                {
+                    return Err(io::Error::other(
+                        "selected reports changed; prepare a fresh draft",
+                    ));
+                }
+                let current = match output.read("summary.md") {
+                    Ok(value) => Some(value),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                if current != self.previous {
+                    return Err(io::Error::other(
+                        "existing draft changed; review a fresh diff",
+                    ));
+                }
                 check()?;
                 output.identity()?;
                 linkat(
@@ -358,6 +376,29 @@ mod tests {
                 .is_err()
         );
         assert_eq!(output.read("summary.md").unwrap(), "new user draft");
+        assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reobserves_all_candidate_dates_and_the_reviewed_revision_base() {
+        let root = fixture().unwrap();
+        let source = Scope::open(root.path()).unwrap();
+        let output = Scope::open(&root.path().join("drafts")).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut draft = output
+            .prepare(&source, source.compare(NAMES).unwrap())
+            .unwrap();
+        std::fs::write(root.path().join("r-oct.txt"), "date: 2027-01-01\n").unwrap();
+        assert!(draft.publish(&source, &output, &stop).is_err());
+        assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 0);
+
+        std::fs::write(output.path.join("summary.md"), "original").unwrap();
+        let mut draft = output
+            .prepare(&source, source.compare(NAMES).unwrap())
+            .unwrap();
+        std::fs::write(output.path.join("summary.md"), "new user edits").unwrap();
+        assert!(draft.publish(&source, &output, &stop).is_err());
+        assert_eq!(output.read("summary.md").unwrap(), "new user edits");
         assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 1);
     }
 }
