@@ -45,6 +45,11 @@ pub(super) const STOP: Shortcut = Shortcut {
     code: 47,
     modifiers: CONTROL | SHIFT,
 };
+pub(super) const SKYDIVE: Shortcut = Shortcut {
+    label: "Control–Shift–V",
+    code: 9,
+    modifiers: CONTROL | SHIFT,
+};
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -118,6 +123,11 @@ extern "C" fn receive(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32
     match key.id {
         1..=3 => super::handle_hotkey(false),
         10 => super::handle_hotkey(true),
+        11 => {
+            if let Some(mtm) = MainThreadMarker::new() {
+                super::skydive::show(mtm);
+            }
+        }
         _ => return NOT_HANDLED,
     }
     0
@@ -129,6 +139,7 @@ pub(super) struct Hotkeys {
     handler: NonNull<c_void>,
     ask: Option<(usize, Registration)>,
     stop: Option<Registration>,
+    skydive: Option<Registration>,
 }
 
 impl Hotkeys {
@@ -152,12 +163,14 @@ impl Hotkeys {
         };
         let handler = handle(status, handler)?;
         let stop = register(target, STOP, 10).ok();
+        let skydive = register(target, SKYDIVE, 11).ok();
         Ok(Self {
             _main_thread: main_thread,
             target,
             handler,
             ask: None,
             stop,
+            skydive,
         })
     }
 
@@ -179,12 +192,17 @@ impl Hotkeys {
     pub(super) fn has_stop(&self) -> bool {
         self.stop.is_some()
     }
+
+    pub(super) fn has_skydive(&self) -> bool {
+        self.skydive.is_some()
+    }
 }
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
         self.ask.take();
         self.stop.take();
+        self.skydive.take();
         // This owns the handler returned by InstallEventHandler on the main thread.
         unsafe {
             RemoveEventHandler(self.handler.as_ptr());

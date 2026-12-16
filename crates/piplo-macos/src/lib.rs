@@ -14,7 +14,12 @@ mod native;
 
 #[cfg(target_os = "macos")]
 pub fn run() -> u8 {
-    native::run()
+    native::run(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_skydive() -> u8 {
+    native::run(true)
 }
 
 #[cfg(target_os = "macos")]

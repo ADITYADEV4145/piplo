@@ -1,0 +1,576 @@
+use super::voice_io::VoiceIo;
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSButton, NSEvent, NSEventType, NSFloatingWindowLevel,
+    NSTextField, NSView, NSWindow, NSWindowStyleMask,
+};
+use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_foundation::{
+    NSError, NSHTTPURLResponse, NSMutableURLRequest, NSPoint, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, NSURLRequest, NSURLSession,
+    NSURLSessionConfiguration, NSURLSessionDelegate, NSURLSessionTask, NSURLSessionTaskDelegate,
+    NSURLSessionWebSocketMessage, NSURLSessionWebSocketTask,
+};
+use piplo_audio::{Drain, Resampler, Waveform};
+use piplo_providers::{
+    Credentials, Keychain, Provider,
+    ledger::{Caps, Ledger, Rate, Reservation, Unit, Usage},
+    realtime::{self, Event},
+};
+use std::{
+    cell::RefCell,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const FRAME: usize = realtime::SAMPLE_RATE as usize / 25;
+const HOLD: u64 = 50_000_000;
+const READY: &str = "Microphone off";
+const DISCLOSURE: &str =
+    "Start streams audio to OpenAI (up to 25 s). No screen or desktop control.";
+
+thread_local! {
+    static PANEL: RefCell<Option<Retained<Panel>>> = const { RefCell::new(None) };
+}
+
+struct Socket {
+    session: Retained<NSURLSession>,
+    task: Retained<NSURLSessionWebSocketTask>,
+    events: Receiver<Event>,
+    incoming: SyncSender<Event>,
+    failed: Arc<AtomicBool>,
+    sends: Arc<AtomicUsize>,
+}
+
+define_class!(
+    // SAFETY: The delegate is stateless and only rejects redirects.
+    #[unsafe(super(NSObject))]
+    #[name = "PiploRealtimeConnectionDelegate"]
+    struct ConnectionDelegate;
+
+    unsafe impl NSObjectProtocol for ConnectionDelegate {}
+    unsafe impl NSURLSessionDelegate for ConnectionDelegate {}
+    unsafe impl NSURLSessionTaskDelegate for ConnectionDelegate {
+        #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
+        unsafe fn reject_redirect(
+            &self,
+            _: &NSURLSession,
+            _: &NSURLSessionTask,
+            _: &NSHTTPURLResponse,
+            _: &NSURLRequest,
+            completion: &DynBlock<dyn Fn(*mut NSURLRequest)>,
+        ) {
+            completion.call((std::ptr::null_mut(),));
+        }
+    }
+);
+
+impl Socket {
+    fn connect() -> Result<Self, &'static str> {
+        let url = NSURL::URLWithString(&ns_string(realtime::ENDPOINT))
+            .ok_or("Invalid Realtime endpoint.")?;
+        let request = NSMutableURLRequest::requestWithURL(&url);
+        let mut key = Keychain
+            .key(Provider::OpenAi)
+            .map_err(|_| "No OpenAI credential in Piplo's Keychain account.")?;
+        let auth = std::str::from_utf8(&key)
+            .ok()
+            .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
+            .map(|key| ns_string(&format!("Bearer {key}")));
+        key.fill(0);
+        let auth = auth.ok_or("Invalid OpenAI credential.")?;
+        request.setValue_forHTTPHeaderField(Some(&auth), &ns_string("Authorization"));
+        let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
+        config.setTimeoutIntervalForResource(realtime::MAX_SECONDS as f64);
+        // SAFETY: This stateless delegate has no thread affinity and uses Foundation's default queue.
+        let session = unsafe {
+            let delegate: Retained<ConnectionDelegate> =
+                msg_send![super(ConnectionDelegate::alloc()), init];
+            NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
+                &config,
+                Some(ProtocolObject::from_ref(&*delegate)),
+                None,
+            )
+        };
+        let task = session.webSocketTaskWithRequest(&request);
+        task.setMaximumMessageSize(256 * 1024);
+        let (incoming, events) = mpsc::sync_channel(1);
+        let socket = Self {
+            session,
+            task,
+            incoming,
+            events,
+            failed: Default::default(),
+            sends: Default::default(),
+        };
+        socket.task.resume();
+        socket.receive();
+        socket.send(&realtime::configure());
+        Ok(socket)
+    }
+
+    fn receive(&self) {
+        let incoming = self.incoming.clone();
+        let callback = RcBlock::new(
+            move |message: *mut NSURLSessionWebSocketMessage, error: *mut NSError| {
+                // SAFETY: Foundation keeps the callback message alive for this invocation.
+                let event = if error.is_null() {
+                    unsafe { message.as_ref() }
+                        .and_then(NSURLSessionWebSocketMessage::string)
+                        .map_or(Event::Failed, |message| {
+                            realtime::event(&message.to_string())
+                        })
+                } else {
+                    Event::Failed
+                };
+                let _ = incoming.try_send(event);
+            },
+        );
+        // SAFETY: Only a thread-safe, bounded sender is captured by the block.
+        unsafe { self.task.receiveMessageWithCompletionHandler(&callback) };
+    }
+
+    fn send(&self, event: &str) {
+        if self.failed.load(Ordering::Acquire) || self.sends.load(Ordering::Acquire) >= 8 {
+            self.failed.store(true, Ordering::Release);
+            return;
+        }
+        self.sends.fetch_add(1, Ordering::AcqRel);
+        let message = NSURLSessionWebSocketMessage::initWithString(
+            NSURLSessionWebSocketMessage::alloc(),
+            &ns_string(event),
+        );
+        let failed = self.failed.clone();
+        let sends = self.sends.clone();
+        let callback = RcBlock::new(move |error: *mut NSError| {
+            if !error.is_null() {
+                failed.store(true, Ordering::Release);
+            }
+            sends.fetch_sub(1, Ordering::AcqRel);
+        });
+        // SAFETY: The only block capture is an atomic failure flag.
+        unsafe { self.task.sendMessage_completionHandler(&message, &callback) };
+    }
+
+    fn poll(&self) -> Option<Event> {
+        if self.failed.load(Ordering::Acquire) {
+            return Some(Event::Failed);
+        }
+        match self.events.try_recv() {
+            Ok(event) => {
+                self.receive();
+                Some(event)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Event::Failed),
+        }
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.task.cancel();
+        self.session.invalidateAndCancel();
+    }
+}
+
+struct Run {
+    socket: Socket,
+    mic: VoiceIo,
+    drain: Drain,
+    expires: Instant,
+    last_input: Instant,
+    ready: bool,
+    processed: bool,
+    pcm: Vec<i16>,
+    resampler: Resampler,
+    wave: Waveform,
+    responses: u8,
+    replying: bool,
+    interrupted: bool,
+    playback: Option<(String, Instant, Instant)>,
+    user: String,
+    reply: String,
+    _budget: Reservation,
+}
+
+impl Run {
+    fn start() -> Result<Self, &'static str> {
+        // SAFETY: Use the static audio media type. The callback has no UI references.
+        unsafe {
+            let media = AVMediaTypeAudio.ok_or("Microphone media type unavailable.")?;
+            match AVCaptureDevice::authorizationStatusForMediaType(media) {
+                AVAuthorizationStatus::Authorized => {}
+                AVAuthorizationStatus::NotDetermined => {
+                    AVCaptureDevice::requestAccessForMediaType_completionHandler(
+                        media,
+                        &RcBlock::new(|_| {}),
+                    );
+                    return Err("Allow microphone access, then press Start again.");
+                }
+                _ => return Err("Allow Piplo or Terminal in Privacy & Security → Microphone."),
+            }
+        }
+        let (mic, drain, processed) = match VoiceIo::start() {
+            Ok((mic, drain)) => (mic, drain, true),
+            Err(error) => {
+                eprintln!("Skydive: voice processing unavailable: {error}");
+                let (mic, drain) = VoiceIo::open(false).map_err(|error| {
+                    eprintln!("Skydive: plain capture failed: {error}");
+                    "Could not open the default microphone and speaker."
+                })?;
+                (mic, drain, false)
+            }
+        };
+        let mut budget = Ledger::open_user()
+            .and_then(|ledger| {
+                ledger.reserve(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        / 86_400,
+                    1,
+                    Some(Rate {
+                        dated: "2026-12-16",
+                        unit: Unit::NanoUsd,
+                        input: 0,
+                        cached_input: 0,
+                        output: 0,
+                        image: None,
+                        audio_millis: None,
+                        minimum: HOLD,
+                    }),
+                    Usage::default(),
+                    Caps {
+                        per_task: HOLD,
+                        daily: 100_000_000,
+                    },
+                )
+            })
+            .map_err(|_| "Cloud spend cap reached or unavailable; no audio sent.")?;
+        let socket = Socket::connect()?;
+        budget.mark_sent();
+        Ok(Self {
+            socket,
+            mic,
+            drain,
+            expires: Instant::now() + Duration::from_secs(realtime::MAX_SECONDS),
+            last_input: Instant::now(),
+            ready: false,
+            processed,
+            pcm: Vec::with_capacity(FRAME),
+            resampler: Resampler::at_rate(realtime::SAMPLE_RATE),
+            wave: Waveform::default(),
+            responses: 0,
+            replying: false,
+            interrupted: false,
+            playback: None,
+            user: String::new(),
+            reply: String::new(),
+            _budget: budget,
+        })
+    }
+
+    fn tick(&mut self, panel: &ViewState) -> Result<(), &'static str> {
+        let now = Instant::now();
+        if now >= self.expires {
+            return Err("Preview time limit reached. Microphone off.");
+        }
+        if !self.mic.healthy() || self.drain.overflowed() != 0 {
+            return Err("Microphone disconnected or audio overflowed. Microphone off.");
+        }
+        if let Some(event) = self.socket.poll() {
+            match event {
+                Event::Ready => {
+                    eprintln!("Skydive: realtime session ready");
+                    self.ready = true;
+                    self.last_input = now;
+                    panel.status.setStringValue(&ns_string(if self.processed {
+                        "MIC ON · Listening · Barge-in available"
+                    } else {
+                        "MIC ON · Listening · Wait for replies; barge-in unavailable"
+                    }));
+                }
+                Event::SpeechStarted => {
+                    eprintln!("Skydive: speech started");
+                    self.mic.silence();
+                    self.interrupted = self.replying;
+                    if let Some((id, start, end)) = self.playback.take()
+                        && now < end
+                    {
+                        let played_ms = now.saturating_duration_since(start).as_millis() as u64;
+                        self.socket.send(&realtime::truncate(&id, played_ms));
+                    }
+                    self.user.clear();
+                    panel.user.setStringValue(&ns_string("You: …"));
+                }
+                Event::Committed => {
+                    if self.responses < realtime::MAX_RESPONSES && !self.replying {
+                        self.responses += 1;
+                        self.replying = true;
+                        self.interrupted = false;
+                        self.reply.clear();
+                        panel.reply.setStringValue(&ns_string("Piplo: …"));
+                        self.socket.send(realtime::respond());
+                    }
+                }
+                Event::UserDelta(text) => {
+                    update(&mut self.user, &panel.user, "You", &text);
+                }
+                Event::UserDone(text) => {
+                    if realtime::stop_word(&text) {
+                        return Err("Stopped by voice. Microphone off.");
+                    }
+                    self.user.clear();
+                    update(&mut self.user, &panel.user, "You", &text);
+                }
+                Event::ReplyStarted => eprintln!("Skydive: response started"),
+                Event::ReplyAudio(id, samples) if !self.interrupted => {
+                    self.mic.play(&samples)?;
+                    let duration = Duration::from_secs_f64(
+                        samples.len() as f64 / f64::from(realtime::SAMPLE_RATE),
+                    );
+                    let (_, _, end) = self.playback.get_or_insert((id, now, now));
+                    *end = (*end).max(now) + duration;
+                }
+                Event::ReplyDelta(text) if !self.interrupted => {
+                    update(&mut self.reply, &panel.reply, "Piplo", &text);
+                }
+                Event::ReplyDone => {
+                    self.replying = false;
+                    eprintln!("Skydive: response finished");
+                }
+                Event::Failed => {
+                    return Err(
+                        "Realtime connection failed. Check the OpenAI key, model access, or connection.",
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !self.replying
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|(_, _, end)| now >= *end + Duration::from_millis(200))
+        {
+            self.playback = None;
+        }
+        if !self.ready || (!self.processed && (self.replying || self.playback.is_some())) {
+            self.drain.clear();
+            self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
+            self.pcm.clear();
+            self.last_input = now;
+            return Ok(());
+        }
+        for _ in 0..4096 {
+            let Some(sample) = self.drain.next_frame() else {
+                break;
+            };
+            self.last_input = now;
+            if !self.resampler.push(sample, |pcm, _| {
+                self.wave.push(pcm);
+                self.pcm.push((pcm * 32768.).round() as i16);
+                if self.pcm.len() == FRAME {
+                    self.socket.send(&realtime::append(&self.pcm));
+                    self.pcm.clear();
+                }
+            }) {
+                return Err("Microphone timing changed. Microphone off.");
+            }
+        }
+        if now.duration_since(self.last_input) >= Duration::from_secs(3) {
+            return Err("No microphone samples. Check the selected input in Sound settings.");
+        }
+        let bars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let wave: String = self
+            .wave
+            .values()
+            .map(|v| bars[(8. * v).ceil() as usize])
+            .into_iter()
+            .collect();
+        panel.wave.setStringValue(&ns_string(&wave));
+        Ok(())
+    }
+}
+
+fn update(buffer: &mut String, label: &NSTextField, prefix: &str, chunk: &str) {
+    if buffer.len() + chunk.len() > 2048 {
+        buffer.clear();
+    }
+    buffer.extend(chunk.chars().take(512));
+    label.setStringValue(&ns_string(&format!("{prefix}: {buffer}")));
+}
+
+struct ViewState {
+    window: Retained<VoicePanel>,
+    status: Retained<NSTextField>,
+    user: Retained<NSTextField>,
+    reply: Retained<NSTextField>,
+    wave: Retained<NSTextField>,
+    run: Option<Run>,
+}
+
+impl ViewState {
+    fn end(&mut self, status: &str) {
+        self.run = None;
+        self.wave.setStringValue(&ns_string(""));
+        self.status.setStringValue(&ns_string(status));
+        eprintln!("Skydive: {status}");
+    }
+}
+
+define_class!(
+    // SAFETY: This window only receives AppKit main-thread events.
+    #[unsafe(super(NSWindow, objc2_app_kit::NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PiploRealtimeVoicePanel"]
+    struct VoicePanel;
+
+    impl VoicePanel {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event.r#type() == NSEventType::KeyDown && event.keyCode() == 53 {
+                stop();
+                return;
+            }
+            // SAFETY: Forward events the panel does not handle to AppKit.
+            unsafe { msg_send![super(self), sendEvent: event] }
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: Targets and timer run on the main thread and own this panel's state.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PiploRealtimeVoiceController"]
+    #[ivars = RefCell<ViewState>]
+    struct Panel;
+
+    impl Panel {
+        #[unsafe(method(start:))]
+        fn start(&self, _: &AnyObject) {
+            let mut state = self.ivars().borrow_mut();
+            if state.run.is_some() { return; }
+            match Run::start() {
+                Ok(run) => {
+                    state.user.setStringValue(&ns_string(""));
+                    state.reply.setStringValue(&ns_string(""));
+                    state.status.setStringValue(&ns_string("Connecting to OpenAI…"));
+                    state.run = Some(run);
+                    eprintln!("Skydive: connecting");
+                }
+                Err(error) => state.end(error),
+            }
+        }
+
+        #[unsafe(method(stop:))]
+        fn stop_panel(&self, _: &AnyObject) { stop(); }
+
+        #[unsafe(method(tick:))]
+        fn tick(&self, _: &NSTimer) {
+            let mut state = self.ivars().borrow_mut();
+            if let Some(mut run) = state.run.take() {
+                match run.tick(&state) {
+                    Ok(()) => state.run = Some(run),
+                    Err(status) => {
+                        drop(run);
+                        state.end(status);
+                    }
+                }
+            }
+        }
+    }
+);
+
+pub(super) fn stop() {
+    PANEL.with_borrow(|panel| {
+        if let Some(panel) = panel
+            && let Ok(mut state) = panel.ivars().try_borrow_mut()
+            && state.run.is_some()
+        {
+            state.end("Stopped. Microphone off.");
+        }
+    });
+}
+
+pub(super) fn show(mtm: MainThreadMarker) {
+    PANEL.with_borrow_mut(|current| {
+        let panel = current.get_or_insert_with(|| build(mtm));
+        panel.ivars().borrow().window.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(mtm).activate();
+    });
+}
+
+fn build(mtm: MainThreadMarker) -> Retained<Panel> {
+    let frame = rect(0., 0., 490., 252.);
+    // SAFETY: Initialize AppKit controls on their owning main thread.
+    unsafe {
+        let window: Retained<VoicePanel> = msg_send![super(VoicePanel::alloc(mtm)),
+            initWithContentRect: frame, styleMask: NSWindowStyleMask::Titled,
+            backing: NSBackingStoreType::Buffered, defer: false];
+        window.setTitle(&ns_string("Piplo · Skydive preview"));
+        window.setLevel(NSFloatingWindowLevel);
+        window.center();
+        let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        window.setContentView(Some(&root));
+        let label = |text, y, h| {
+            let view = NSTextField::labelWithString(&ns_string(text), mtm);
+            view.setFrame(rect(14., y, 460., h));
+            view.setMaximumNumberOfLines(3);
+            root.addSubview(&view);
+            view
+        };
+        label(DISCLOSURE, 218., 28.);
+        let state = ViewState {
+            window,
+            status: label(READY, 184., 36.),
+            wave: label("", 155., 26.),
+            user: label("", 104., 48.),
+            reply: label("", 54., 48.),
+            run: None,
+        };
+        let panel: Retained<Panel> = msg_send![
+            super(Panel::alloc(mtm).set_ivars(RefCell::new(state))),
+            init
+        ];
+        for (title, x, action) in [
+            ("Start mic", 14., sel!(start:)),
+            ("Stop (Esc)", 146., sel!(stop:)),
+        ] {
+            let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect(x, 12., 124., 32.));
+            button.setTitle(&ns_string(title));
+            button.setTarget(Some(&panel));
+            button.setAction(Some(action));
+            root.addSubview(&button);
+        }
+        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            0.015,
+            &panel,
+            sel!(tick:),
+            None,
+            true,
+        );
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        panel
+    }
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+fn ns_string(text: &str) -> Retained<NSString> {
+    NSString::from_str(text)
+}

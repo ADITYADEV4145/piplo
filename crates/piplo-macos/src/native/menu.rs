@@ -3,7 +3,7 @@
 
 use super::{
     App,
-    shortcuts::{ASK_OPTIONS, Hotkeys, STOP},
+    shortcuts::{ASK_OPTIONS, Hotkeys, SKYDIVE, STOP},
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, sel};
@@ -16,6 +16,7 @@ use objc2_foundation::NSString;
 pub(super) struct Menus {
     item: Retained<NSStatusItem>,
     ask: Retained<NSMenuItem>,
+    skydive: Retained<NSMenuItem>,
     guide: Retained<NSMenuItem>,
     stop: Retained<NSMenuItem>,
     quit: Retained<NSMenuItem>,
@@ -40,6 +41,8 @@ impl Menus {
         root.addItem(&disabled("Piplo · Offline", mtm));
         let ask = menu_item("Ask…", mtm);
         root.addItem(&ask);
+        let skydive = menu_item("Skydive voice preview…", mtm);
+        root.addItem(&skydive);
         let guide = menu_item("Guide focused window…", mtm);
         root.addItem(&guide);
         let stop = menu_item("Stop", mtm);
@@ -88,6 +91,7 @@ impl Menus {
         Self {
             item,
             ask,
+            skydive,
             guide,
             stop,
             delay,
@@ -108,6 +112,7 @@ impl Menus {
         unsafe {
             for (item, action) in [
                 (&self.ask, sel!(ask:)),
+                (&self.skydive, sel!(skydive:)),
                 (&self.guide, sel!(guide:)),
                 (&self.capture, sel!(captureRegion:)),
                 (&self.stop, sel!(stop:)),
@@ -146,6 +151,12 @@ impl Menus {
             "Global Stop unavailable; Escape in panel or use menu Stop".into()
         };
         self.stop_status.setTitle(&NSString::from_str(&stop));
+        let skydive = if hotkeys.is_some_and(Hotkeys::has_skydive) {
+            format!("Skydive voice preview…  ({})", SKYDIVE.label)
+        } else {
+            "Skydive voice preview…".into()
+        };
+        self.skydive.setTitle(&NSString::from_str(&skydive));
     }
 
     pub(super) fn uninstall(&self) {

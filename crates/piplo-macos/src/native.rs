@@ -14,6 +14,7 @@ mod panel;
 mod report_demo;
 mod report_status;
 mod shortcuts;
+mod skydive;
 mod voice_fixture;
 mod voice_io;
 
@@ -70,7 +71,7 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Retained<App>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn run() -> u8 {
+pub(super) fn run(show_skydive: bool) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("Piplo Desktop must launch on its main thread.");
         return 1;
@@ -84,6 +85,9 @@ pub(super) fn run() -> u8 {
         let controller = App::new(mtm);
         CONTROLLER.with_borrow_mut(|slot| *slot = Some(controller.clone()));
         controller.start();
+        if show_skydive {
+            skydive::show(mtm);
+        }
         app.run();
         let worker = controller.shutdown();
         CONTROLLER.with_borrow_mut(|slot| *slot = None);
@@ -95,6 +99,9 @@ pub(super) fn run() -> u8 {
 }
 
 fn handle_hotkey(stop: bool) {
+    if stop {
+        skydive::stop();
+    }
     if stop && report_status::stop_from_hotkey() {
         return;
     }
@@ -139,7 +146,13 @@ define_class!(
         fn ask(&self, _sender: Option<&AnyObject>) { self.show_ask(Instant::now()); }
 
         #[unsafe(method(stop:))]
-        fn stop(&self, _sender: Option<&AnyObject>) { self.dismiss(true, true); }
+        fn stop(&self, _sender: Option<&AnyObject>) {
+            skydive::stop();
+            self.dismiss(true, true);
+        }
+
+        #[unsafe(method(skydive:))]
+        fn skydive(&self, _sender: Option<&AnyObject>) { skydive::show(self.mtm()); }
 
         #[unsafe(method(guide:))]
         fn guide(&self, _sender: Option<&AnyObject>) { self.start_guide(); }
@@ -200,7 +213,10 @@ define_class!(
         }
 
         #[unsafe(method(suspend:))]
-        fn suspend(&self, _notification: &NSNotification) { self.dismiss(false, false); }
+        fn suspend(&self, _notification: &NSNotification) {
+            skydive::stop();
+            self.dismiss(false, false);
+        }
 
         #[unsafe(method(poll:))]
         fn poll(&self, _timer: &NSTimer) { self.poll_delay(); }
@@ -526,6 +542,7 @@ impl App {
     }
 
     fn shutdown(&self) -> Option<DelayedWorker> {
+        skydive::stop();
         let mut state = self.ivars().borrow_mut();
         if state.shutting_down {
             return None;

@@ -17,6 +17,11 @@ fn main() -> std::process::ExitCode {
             }
         }
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
+        Some("--skydive") if args.next().is_none() => piplo_macos::run_skydive().into(),
+        Some("--skydive") => {
+            eprintln!("Usage: piplo-desktop --skydive");
+            std::process::ExitCode::FAILURE
+        }
         Some("--mic-check") => {
             let seconds = args
                 .next()
