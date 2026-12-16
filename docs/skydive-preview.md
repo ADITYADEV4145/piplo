@@ -1,6 +1,6 @@
 # Skydive-style voice preview on macOS
 
-This is a voice-only, opt-in OpenAI Realtime preview, not a replacement for the offline Call. It has no text box, capture of the screen, or computer-control tools. Starting the panel does not turn on the microphone or contact OpenAI. **Start mic** enables both and streams microphone audio to OpenAI; do not use it around private conversations.
+This is a voice-only, opt-in OpenAI Realtime desktop mode. Opening the panel does not turn on the microphone or contact OpenAI. **Start mic** streams microphone audio. **Share main display** separately opts in to sending the visible content of the main display to OpenAI. Turn off sharing before displaying anything private; removing a frame from conversation context does not retract a transmission.
 
 ```sh
 git pull --ff-only
@@ -13,7 +13,9 @@ Alternatively, open **Skydive voice preview…** in Piplo's menu bar, or press *
 1. Say “Reply with just the word hello.” Look for the input waveform and the two transcripts, and listen for the reply.
 2. In voice-processing mode, speak over a reply. Playback should cut when the server reports speech onset. If voice processing fails, the panel says barge-in is unavailable and gates outgoing microphone audio during replies to avoid a feedback loop.
 3. Press **Stop**, use **Escape** in the panel, or press the global **Control–Shift–Period** if registered. These stop capture and queued playback and close the WebSocket without waiting for OpenAI. Saying “stop” also ends capture once the server recognizes it; it is not an offline emergency control and cannot be relied on during gated playback.
-4. The preview ends after 25 seconds and allows at most two model responses. Each started connection counts a conservative $0.05 allowance against Piplo's existing $0.10 local daily cloud cap. This is neither an invoice nor a provider-side spending limit.
+4. Say “Open Safari.” Wait for the precise local approval prompt, then say “Yes.” The panel reports success only after checking the frontmost app. Opening an HTTPS URL and typing into a focused TextEdit document also require approval; typing needs **Privacy & Security → Accessibility**. Browser and text checks can report failure or an unverified result rather than claiming success.
+5. Press **Share main display**. If requested, allow Screen Recording in System Settings and try again. Ask “Point to Safari’s address bar.” The annotation appears on the main display only if the image used for the answer is still current. It does not click. Sessions sample at about one frame per second, send only changes, and request a new frame after dispatch and again after independent readback.
+6. The session ends after five minutes without speech, or earlier if provider connection or local spend limits are reached. Piplo reserves against its existing $0.10 daily cap, conservatively meters transcription, and reconciles replies with reported token usage. This is not a provider-side spending limit.
 
 The panel and stderr report permission and transport failures. Logs prefixed with `Skydive:` do not include the credential, transcript, or audio. Use the offline `--call` mode for scoped desktop commands and `--mic-check 12` to diagnose the local recognizer. When comparing recognition, use direct speech or a second device, not the Mac's own speakers: voice processing is designed to remove acoustic echo.
 
@@ -23,4 +25,4 @@ The panel and stderr report permission and transport failures. Logs prefixed wit
 
 [Freefall](https://github.com/walidboulanouar/freefall/tree/2c67a77efcbe2b9241bc88e3819b78595f016530) was reviewed as an MIT-licensed reference. Its OpenAI live backend maintains one WebSocket, sends 24 kHz audio, and replaces old screenshot items with a low-rate stream of new images. Its client keeps capture and pointing separate from dispatch; its live agent checks for stale observations and stops delegated work independently. No Freefall source or assets are included in Piplo.
 
-The next desktop slice is consented capture of a selected window and a read-only pointing overlay using Piplo's existing ScreenCaptureKit and Guide paths. Any desktop execution needs the existing typed allowlist, exact confirmation for sensitive effects, fresh scope/frame checks, and independent result verification. This preview does not act before or after a turn, and does not request Screen Recording or Accessibility permission.
+The model can request app launch, HTTPS navigation, TextEdit insertion, and read-only pointing. There are no arbitrary click, key, scroll, drag, or computer-use fallback tools, and no send, buy, delete, or credential-entry tools. New speech interrupts playback and invalidates stale proposals; mutations wait for a complete, separately recognized approval. Skydive currently does not dispatch actions from partial speech or control a secondary display.
