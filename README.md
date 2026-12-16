@@ -51,6 +51,12 @@ cargo run --release --locked -p piplo-cli -- bench
 
 Replay emits deterministic JSONL; the benchmark emits a JSON object with measurements and queue bounds. See [architecture](docs/architecture.md), [benchmarks](docs/benchmarks.md) and [phase status](docs/status.md).
 
+## Local release candidate
+
+Run `cargo run --release --locked -p xtask -- bench` for the portable release suite. On Apple Silicon macOS, build a local unsigned app with `cargo run --release --locked -p xtask -- package "$HOME/Piplo-local-rc"` (use a new output directory).
+
+See the [release decision, install checklist and notes](docs/p08-release-verification.md), [supported applications](docs/supported-applications.md), [privacy policy](PRIVACY.md), [security reporting](SECURITY.md), and [contribution guide](CONTRIBUTING.md). Physical Mac and signing gates are not qualified; this is not a public release.
+
 ## Development
 
 Install [Rustup](https://rustup.rs/). This workspace selects Rust 1.95.0 and has no platform-specific prerequisites for the portable checks.

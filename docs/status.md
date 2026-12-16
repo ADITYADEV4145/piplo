@@ -1,8 +1,17 @@
 # Phase status
 
+## P08 — Performance, reliability and release
+
+1. **Suite:** 42 portable oracle-checked scenarios, each run 30 times under saved seeds. All 1,260 trials matched expectations, including 450 expected denials or abstentions. Offline model inference and actual speech are not represented by the deterministic/text fixtures.
+2. **Environment:** [Raw results and methods](benchmarks.md) identify the Linux replay host. Native timings, thermal state, memory and device evidence remain pending. Provider transport results are separate from both sets.
+3. **Profiling:** Source review and prior model load probes only. Linux performance counters were unavailable; profiling native copies, AX waits and remote context remains open.
+4. **Reliability:** 1,000/1,000 reducer interruptions passed, with zero late fixture dispatches. Offline suite tracing was clean. Native effect-boundary, OS fault and 60-minute soak tests remain pending.
+5. **Packaging:** The Rust packager targets macOS 14+ arm64, adds bundled report resources and emits an unsigned local archive, checksum and version metadata. Mac install, upgrade, migration, uninstall, dependency clearance and signing remain open.
+6. **Release:** [Release matrix](p08-release-verification.md) separates portable success, local Mac qualification and blocked public distribution. The owner has yet to select a license. Next: run the matrix on a clean Apple Silicon Mac before considering a release.
+
 ## P07 — Editable local workflows and verified report demo
 
-1. **Files:** Scoped directory descriptors, simple report names, no symlink leaf traversal, bounded reads, unique date ordering, no-overwrite draft publication, and exact readback. The demo uses disposable synthetic reports.
+1. **Files:** Scoped directory descriptors, simple report names, no symlink leaf traversal, bounded reads, unique date ordering, no-overwrite draft publication, and exact readback. The demo uses bundled synthetic reports.
 2. **Journeys:** The native hero guides the user to the approval control, verifies the fixture filter and Drive open, then hands back to the reviewed background comparison. Background mode checks the frontmost TextEdit identity across publication and can explicitly reveal the result in Finder after writing. Physical Finder/TextEdit behavior is pending.
 3. **Hero:** The runnable offline journey supports narrowing to latency and accuracy and choosing a table before approval. It preserves absent metrics and source units, links selected sources and shows a full replacement diff for revisions.
 4. **Teach:** The experimental CLI supports semantic review, naming, versioned SQLite storage, edit/delete, non-writing dry run, and one freshly approved, independently verified write per replay. It stores no capture or approval.

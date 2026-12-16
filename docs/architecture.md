@@ -1,5 +1,19 @@
 # Architecture
 
+```text
+AppKit / terminal input ──► session owner ──► scoped observation + planner
+Stop / lifecycle ─────────► session owner ◄── typed proposal
+                            │ review + separate approval
+                            ▼
+                     policy + freshness check ──► scoped adapter
+                            ▲                           │
+                            └──── independent readback ─┘
+
+Optional provider: preview ─► send approval ─► ledger + transport
+                                              └─► typed proposal only
+Guide: read-only scoped observation ─► outline (no effect adapter)
+```
+
 Piplo lives in one process. P00 uses only a synthetic desktop and a deterministic report matcher; it does not interact with macOS or call a model.
 
 | Component | Responsibility |
