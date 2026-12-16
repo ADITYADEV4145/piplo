@@ -3,7 +3,8 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_avf_audio::{
     AVAudioBuffer, AVAudioCommonFormat, AVAudioEngine, AVAudioFormat, AVAudioInputNode,
-    AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime, AVSpeechSynthesizer, AVSpeechUtterance,
+    AVAudioOutputNode, AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime, AVSpeechSynthesizer,
+    AVSpeechUtterance,
 };
 use objc2_foundation::{NSDate, NSRunLoop};
 use piplo_audio::{Drain, RING_FRAMES, channel};
@@ -28,11 +29,13 @@ struct ReplyAudio {
 pub(super) struct VoiceIo {
     engine: Retained<AVAudioEngine>,
     mic: Retained<AVAudioInputNode>,
+    output: Retained<AVAudioOutputNode>,
     player: Retained<AVAudioPlayerNode>,
     format: Retained<AVAudioFormat>,
     input_failed: Arc<AtomicBool>,
     reply: Option<Arc<Mutex<ReplyAudio>>>,
     started: bool,
+    voice_processing: bool,
 }
 
 impl VoiceIo {
@@ -47,19 +50,13 @@ impl VoiceIo {
         unsafe {
             let engine = AVAudioEngine::new();
             let mic = engine.inputNode();
-            let output = engine.outputNode();
             if voice_processing {
                 mic.setVoiceProcessingEnabled_error(true)
                     .map_err(|error| format!("enable input voice processing: {error}"))?;
-                if !output.isVoiceProcessingEnabled() {
-                    output
-                        .setVoiceProcessingEnabled_error(true)
-                        .map_err(|error| format!("enable output voice processing: {error}"))?;
-                }
-                if !mic.isVoiceProcessingEnabled() || !output.isVoiceProcessingEnabled() {
-                    return Err("Voice processing was not enabled on both I/O nodes.".into());
-                }
+                mic.setVoiceProcessingBypassed(false);
+                mic.setVoiceProcessingInputMuted(false);
             }
+            let output = engine.outputNode();
             let capture = mic.outputFormatForBus(0);
             let rate = capture.sampleRate() as u32;
             if !(8_000..=384_000).contains(&rate)
@@ -132,20 +129,18 @@ impl VoiceIo {
             let io = Self {
                 engine,
                 mic,
+                output,
                 player,
                 format,
                 input_failed,
                 reply: None,
                 started: false,
+                voice_processing,
             };
             io.engine
                 .startAndReturnError()
                 .map_err(|error| format!("start audio engine ({rate} Hz): {error}"))?;
-            if voice_processing
-                && (!io.mic.isVoiceProcessingEnabled()
-                    || io.mic.isVoiceProcessingBypassed()
-                    || !output.isVoiceProcessingEnabled())
-            {
+            if voice_processing && !io.voice_processing_active() {
                 return Err(
                     "The active audio graph did not retain input and output voice processing."
                         .into(),
@@ -166,6 +161,18 @@ impl VoiceIo {
     pub(super) fn running(&self) -> bool {
         // SAFETY: The caller owns the graph on this thread.
         unsafe { self.engine.isRunning() }
+    }
+
+    pub(super) fn voice_processing_active(&self) -> bool {
+        // SAFETY: Both I/O nodes belong to this running engine, queried on its owner thread.
+        self.voice_processing
+            && unsafe {
+                self.engine.isRunning()
+                    && self.mic.isVoiceProcessingEnabled()
+                    && !self.mic.isVoiceProcessingBypassed()
+                    && !self.mic.isVoiceProcessingInputMuted()
+                    && self.output.isVoiceProcessingEnabled()
+            }
     }
 
     pub(super) fn speak(&mut self, speech: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {

@@ -258,8 +258,8 @@ pub fn respond_for_turn(turn: u64) -> String {
     json!({"type":"response.create","event_id":format!("piplo-reply-{turn}")}).to_string()
 }
 
-pub fn gate_playback_capture(voice_processed: bool, allow_barge_in: bool, audible: bool) -> bool {
-    audible && !(voice_processed && allow_barge_in)
+pub fn gate_playback_capture(voice_processed: bool, audible: bool) -> bool {
+    audible && !voice_processed
 }
 
 pub fn truncate(item_id: &str, played_ms: u64) -> String {
@@ -572,11 +572,11 @@ mod tests {
     }
 
     #[test]
-    fn acoustic_echo_gate_opens_while_thinking_and_requires_voice_processing_to_opt_out() {
-        assert!(gate_playback_capture(true, false, true));
-        assert!(gate_playback_capture(false, true, true));
-        assert!(!gate_playback_capture(true, true, true));
-        assert!(!gate_playback_capture(false, false, false));
+    fn acoustic_echo_gate_only_pauses_unprocessed_capture_during_playback() {
+        assert!(gate_playback_capture(false, true));
+        assert!(!gate_playback_capture(true, true));
+        assert!(!gate_playback_capture(true, false));
+        assert!(!gate_playback_capture(false, false));
     }
 
     #[test]

@@ -56,6 +56,17 @@ enum Verify {
     Folder(PathBuf),
 }
 
+pub(super) fn resolve_blank_textedit(insert: String) -> Result<Resolved, &'static str> {
+    let resolved = resolve(Intent::Type(insert))?;
+    match &resolved {
+        Resolved::Preview {
+            action: Action::Text { preview, .. },
+            ..
+        } if preview.is_blank_document() => Ok(resolved),
+        _ => Err("The focused TextEdit document is not blank."),
+    }
+}
+
 pub(super) fn resolve(intent: Intent) -> Result<Resolved, &'static str> {
     let workspace = NSWorkspace::sharedWorkspace();
     let (action, label) = match intent {

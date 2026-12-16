@@ -594,6 +594,10 @@ pub(super) struct TextPreview {
 }
 
 impl TextPreview {
+    pub(super) fn is_blank_document(&self) -> bool {
+        self.before.is_empty() && text(&self.element, "AXRole").as_deref() == Some("AXTextArea")
+    }
+
     pub(super) fn observe(pid: i32, insert: String) -> Option<Self> {
         let (element, before, range) = focused_text(pid)?;
         let units = before.encode_utf16().collect::<Vec<_>>();

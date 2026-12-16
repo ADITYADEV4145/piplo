@@ -124,6 +124,18 @@ pub(crate) fn skydive_fast_path(text: &str) -> Option<Intent> {
     parse(text).filter(|intent| matches!(intent, Intent::OpenApp(_) | Intent::Browse(_)))
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn skydive_blank_textedit(text: &str) -> Option<&str> {
+    let text = text.trim().trim_end_matches(['.', '?', '!']);
+    let lower = text.to_ascii_lowercase();
+    let insert = lower
+        .strip_prefix("type ")?
+        .strip_suffix(" into the blank textedit document")?;
+    let insert = &text[5..5 + insert.len()];
+    (!insert.trim().is_empty() && insert.len() <= 480 && !insert.chars().any(char::is_control))
+        .then_some(insert.trim())
+}
+
 fn app_key(name: &str) -> String {
     let lower = name.to_lowercase();
     lower
@@ -189,6 +201,26 @@ mod tests {
         );
         assert_eq!(skydive_fast_path("Open http://example.com"), None);
         assert_eq!(skydive_fast_path("Quit Safari"), None);
+    }
+
+    #[test]
+    fn blank_textedit_shortcut_requires_explicit_target_and_preserves_text() {
+        assert_eq!(
+            skydive_blank_textedit("Type Hello, Piplo! into the blank TextEdit document."),
+            Some("Hello, Piplo!")
+        );
+        assert_eq!(
+            skydive_blank_textedit("Type hello into the TextEdit document."),
+            None
+        );
+        assert_eq!(
+            skydive_blank_textedit("Type hello into the blank TextEdit document, then save it."),
+            None
+        );
+        assert_eq!(
+            skydive_blank_textedit("Type \nhello into the blank TextEdit document"),
+            None
+        );
     }
 
     #[test]

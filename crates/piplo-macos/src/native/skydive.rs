@@ -5,7 +5,7 @@ use super::{
     skydive_screen::{Frame as ScreenFrame, Point, Screen},
     voice_io::VoiceIo,
 };
-use crate::desktop_intent::{self, Intent};
+use crate::desktop_intent;
 use crate::skydive_policy::{DisplayBounds, sensitive};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -338,7 +338,6 @@ struct Run {
     capture_watchdog: realtime::CaptureWatchdog,
     ready: bool,
     processed: bool,
-    allow_barge_in: bool,
     pcm: Vec<i16>,
     connecting_audio: realtime::ConnectingAudio,
     overflows: u64,
@@ -400,7 +399,7 @@ struct ActionBatch {
 
 struct PendingStep {
     job: grounding::Job,
-    capture: Option<CapturedInput>,
+    capture: CapturedInput,
     _budget: Reservation,
 }
 
@@ -467,9 +466,7 @@ impl DesktopTask {
                     let mut actions: VecDeque<_> = actions.into_iter().flatten().collect();
                     self.continuation = Some(next);
                     if let Some(action) = actions.pop_front() {
-                        let capture = pending
-                            .capture
-                            .ok_or("No screenshot for the requested input.")?;
+                        let capture = pending.capture;
                         let count = 1 + actions.len();
                         if self.actions + count > grounding::MAX_STEPS {
                             return Err(
@@ -519,10 +516,6 @@ impl DesktopTask {
         if self.batch.is_none() && self.requests > grounding::MAX_STEPS {
             return Err("Task reached the request limit without verifying completion.");
         }
-        if self.requests == 0 {
-            self.request(ledger, cap, None)?;
-            return Ok(None);
-        }
         let Some(frame) = self.screen.poll(now, Duration::ZERO) else {
             return Ok(None);
         };
@@ -541,7 +534,7 @@ impl DesktopTask {
             }
             return self.prepare_action(action, input_frame, frame.dimensions, focus);
         }
-        self.request(ledger, cap, Some((frame, focus)))?;
+        self.request(ledger, cap, frame, focus)?;
         Ok(None)
     }
 
@@ -549,30 +542,13 @@ impl DesktopTask {
         &mut self,
         ledger: &Ledger,
         cap: u64,
-        frame: Option<(ScreenFrame, Option<ax::InputTarget>)>,
+        frame: ScreenFrame,
+        focus: Option<ax::InputTarget>,
     ) -> Result<(), &'static str> {
-        let (previous, capture) = if let Some((frame, focus)) = frame {
-            let continuation = self
-                .continuation
-                .take()
-                .ok_or("The screenshot has no matching tool call.")?;
-            let capture = CapturedInput {
-                frame: (frame.display, frame.bounds, frame.fingerprint),
-                dimensions: frame.dimensions,
-                focus,
-            };
-            (
-                Some((
-                    continuation,
-                    grounding::Screenshot {
-                        jpeg: frame.jpeg,
-                        dimensions: frame.dimensions,
-                    },
-                )),
-                Some(capture),
-            )
-        } else {
-            (None, None)
+        let capture = CapturedInput {
+            frame: (frame.display, frame.bounds, frame.fingerprint),
+            dimensions: frame.dimensions,
+            focus,
         };
         let capture_elapsed = self.step_started.elapsed();
         let mut budget = cloud_hold(ledger, GROUND_HOLD, cap)?;
@@ -588,7 +564,11 @@ impl DesktopTask {
             self.credential.clone(),
             &self.instruction,
             &self.utterance,
-            previous,
+            grounding::Screenshot {
+                jpeg: frame.jpeg,
+                dimensions: frame.dimensions,
+            },
+            self.continuation.take(),
         )
         .map_err(|_| "Could not start the computer-use request.")?;
         budget.mark_sent();
@@ -733,6 +713,7 @@ impl Run {
         );
         let mic_budget = cloud_hold(&ledger, MIC_HOLD, budget_cap).ok();
         let (mic, drain, processed) = open_capture()?;
+        eprintln!("Skydive: audio engine started (voice processing={processed})");
         let now = Instant::now();
         Ok(Self {
             socket,
@@ -769,7 +750,6 @@ impl Run {
             capture_watchdog: realtime::CaptureWatchdog::new(now),
             ready: false,
             processed,
-            allow_barge_in: std::env::var("PIPLO_SKYDIVE_BARGE_IN").as_deref() == Ok("1"),
             pcm: Vec::with_capacity(FRAME),
             connecting_audio: realtime::ConnectingAudio::default(),
             overflows: 0,
@@ -861,13 +841,11 @@ impl Run {
                     for frame in self.connecting_audio.take() {
                         self.socket.send_audio(&frame);
                     }
-                    panel.status.setStringValue(&ns_string(
-                        if self.processed && self.allow_barge_in {
-                            "MIC ON · Listening · Barge-in available"
-                        } else {
-                            "MIC ON · Listening · Mic pauses during speaker playback"
-                        },
-                    ));
+                    panel.status.setStringValue(&ns_string(if self.processed {
+                        "MIC ON · Listening · Barge-in available"
+                    } else {
+                        "MIC ON · Listening · Mic pauses during speaker playback"
+                    }));
                 }
                 Event::SpeechStarted(id) => {
                     self.activity.heard(now);
@@ -974,11 +952,21 @@ impl Run {
                         eprintln!("Skydive: final transcript superseded by a newer speech onset");
                         return Ok(());
                     }
-                    if let Some(intent) = desktop_intent::skydive_fast_path(&text) {
-                        eprintln!("Skydive: matched local {}", intent.kind());
+                    let local = if let Some(intent) = desktop_intent::skydive_fast_path(&text) {
+                        Some((intent.kind(), desktop_call::resolve(intent)))
+                    } else {
+                        desktop_intent::skydive_blank_textedit(&text).map(|insert| {
+                            (
+                                "verified TextEdit insert",
+                                desktop_call::resolve_blank_textedit(insert.to_owned()),
+                            )
+                        })
+                    };
+                    if let Some((kind, resolved)) = local {
+                        eprintln!("Skydive: matched local {kind}");
                         self.handled = true;
                         self.request_queued = false;
-                        let status = self.propose_desktop(panel, now, intent, sensitive(&text));
+                        let status = self.propose_desktop(panel, now, resolved, sensitive(&text));
                         if let Some((id, _)) = self.waiting_tool.take() {
                             self.socket.send(&realtime::tool_result(&id, status));
                         }
@@ -1291,6 +1279,11 @@ impl Run {
             self.restart_capture(reason);
             return;
         }
+        let processed = mic.voice_processing_active();
+        if self.processed != processed {
+            self.processed = processed;
+            eprintln!("Skydive: audio route changed (voice processing={processed})");
+        }
         let overflows = self.drain.overflowed();
         if overflows != self.overflows {
             eprintln!(
@@ -1305,7 +1298,6 @@ impl Run {
         }
         if realtime::gate_playback_capture(
             self.processed,
-            self.allow_barge_in,
             self.playback.is_some() || self.jitter.is_some(),
         ) {
             if self.drain.next_frame().is_some() {
@@ -1317,9 +1309,9 @@ impl Run {
             self.drain.clear();
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
-            panel.wave.setStringValue(&ns_string(
-                "Speaking · Microphone gated against speaker echo",
-            ));
+            panel
+                .wave
+                .setStringValue(&ns_string("Speaking · Mic paused · Barge-in unavailable"));
             return;
         }
         for _ in 0..4096 {
@@ -1368,9 +1360,14 @@ impl Run {
         } else {
             "Listening"
         };
+        let fallback = if self.ready && !self.processed {
+            " · Barge-in unavailable"
+        } else {
+            ""
+        };
         panel
             .wave
-            .setStringValue(&ns_string(&format!("{phase}  {wave}")));
+            .setStringValue(&ns_string(&format!("{phase}  {wave}{fallback}")));
     }
 
     fn reset_audio(&mut self) {
@@ -1453,10 +1450,10 @@ impl Run {
         &mut self,
         panel: &ViewState,
         now: Instant,
-        intent: Intent,
+        resolved: Result<Resolved, &'static str>,
         request_sensitive: bool,
     ) -> &'static str {
-        match desktop_call::resolve(intent) {
+        match resolved {
             Ok(Resolved::Preview { action, label }) => {
                 let effect = Effect::Desktop(action);
                 if request_sensitive || sensitive(&label) {
@@ -1496,7 +1493,11 @@ impl Run {
                     self.readback = Some((readback, started));
                     "Requested the action; waiting for independent verification."
                 }
-                Ok(Dispatched::Verified(status)) | Err(status) => status,
+                Ok(Dispatched::Verified(status)) => {
+                    self.task_narration = Some(status);
+                    status
+                }
+                Err(status) => status,
             },
             Effect::Input {
                 input,
