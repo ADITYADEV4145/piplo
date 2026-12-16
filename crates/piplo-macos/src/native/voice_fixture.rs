@@ -1,15 +1,17 @@
 use super::cloud_planner::CloudPlanner;
+use super::desktop_call::{self, Dispatched, Resolved};
 use super::local_planner::LocalPlanner;
 use super::voice_io::VoiceIo;
+use crate::desktop_intent;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSControl, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSTextField,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceWillSleepNotification,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
@@ -340,6 +342,7 @@ enum Approval {
     Send,
     Cloud,
     Local,
+    Desktop(desktop_call::Action),
 }
 
 struct State {
@@ -365,6 +368,8 @@ struct State {
     call: Option<Call<Approval>>,
     speech: Option<Retained<AVSpeechSynthesizer>>,
     voice_io: Option<VoiceIo>,
+    desktop_readback: Option<desktop_call::Pending>,
+    call_status_item: Option<Retained<NSStatusItem>>,
     speech_until: Option<Instant>,
     speech_tail: Option<Instant>,
 }
@@ -378,6 +383,15 @@ impl State {
         self.message(message);
         if self.call_idle.is_some() {
             log_error(message);
+        }
+    }
+
+    fn mic_badge(&self, title: &str) {
+        if let Some(mtm) = MainThreadMarker::new()
+            && let Some(item) = &self.call_status_item
+            && let Some(button) = item.button(mtm)
+        {
+            button.setTitle(&ns(title));
         }
     }
 
@@ -441,6 +455,7 @@ impl State {
     }
 
     fn stop(&mut self) {
+        self.desktop_readback = None;
         self.call = None;
         self.silence();
         if let Some(capture) = &self.capture {
@@ -462,6 +477,11 @@ impl State {
             self.indicator.setStringValue(&ns("Microphone off"));
         }
         self.voice_io = None;
+        self.mic_badge(if self.capture.is_some() {
+            "Piplo · Mic stopping"
+        } else {
+            "Piplo Call"
+        });
         self.turn.stop();
         self.cloud.stop();
         self.cloud_receipt = None;
@@ -545,6 +565,9 @@ impl State {
             "MIC ON · Push to talk"
         }));
         self.message("Microphone authorized. Listening locally.");
+        if call {
+            self.mic_badge("Piplo · Mic on");
+        }
         std::thread::spawn(move || capture(shared, decoder, listening, call, voice));
     }
 
@@ -585,6 +608,36 @@ impl State {
         self.cloud_receipt = None;
         if let Some(local) = &mut self.local {
             local.stop();
+        }
+        if self.call.is_some() {
+            let fixture = piplo_speech::parse(text);
+            let is_report = matches!(fixture, piplo_speech::Command::Open(_))
+                || text
+                    .to_ascii_lowercase()
+                    .split_whitespace()
+                    .any(|word| word.trim_matches(|c: char| !c.is_alphanumeric()) == "report");
+            if let Some(intent) = desktop_intent::parse(text)
+                && !(is_report && matches!(intent, desktop_intent::Intent::OpenApp(_)))
+            {
+                eprintln!("Call: intent {}", intent.kind());
+                match desktop_call::resolve(intent) {
+                    Ok(Resolved::Read(result)) => {
+                        self.message(&result);
+                        self.speak(&result);
+                    }
+                    Ok(Resolved::Preview { action, label }) => {
+                        let prompt = format!("{label} Please confirm.");
+                        self.message(&prompt);
+                        self.offer(Approval::Desktop(action), &prompt);
+                    }
+                    Err(error) => {
+                        self.message(error);
+                        self.speak(error);
+                    }
+                }
+                return;
+            }
+            eprintln!("Call: intent {fixture:?}");
         }
         let now = Instant::now();
         match self.turn.submit(text, now) {
@@ -649,7 +702,6 @@ impl State {
     fn committed(&mut self, id: u64, text: &str, at: Instant) {
         if self.call.is_some() {
             eprintln!("Call: heard {text:?}");
-            eprintln!("Call: intent {:?}", piplo_speech::parse(text));
         }
         let now = Instant::now();
         match self.call.as_mut().map(|call| call.reply(id, text, now)) {
@@ -664,11 +716,26 @@ impl State {
                 self.speak("Cancelled.");
             }
             Some(Reply::Approve(approval)) => {
-                if !self.window.isKeyWindow() || self.audio_changed() {
+                if (!self.window.isKeyWindow() && !matches!(approval, Approval::Desktop(_)))
+                    || self.audio_changed()
+                {
                     self.stop();
                     return;
                 }
                 match approval {
+                    Approval::Desktop(action) => {
+                        eprintln!("Call: intent approve desktop action");
+                        match action.dispatch(|| self.call.is_some() && !self.audio_changed()) {
+                            Ok(Dispatched::AwaitingReadback(pending)) => {
+                                self.desktop_readback = Some(pending);
+                                self.message("Checking the result…");
+                            }
+                            Ok(Dispatched::Verified(status)) | Err(status) => {
+                                self.message(status);
+                                self.speak(status);
+                            }
+                        }
+                    }
                     Approval::Plan(plan) => self.held = Some((plan, now, Some(at))),
                     Approval::Send => {
                         let status = self.cloud.send();
@@ -823,10 +890,21 @@ impl State {
             }
             if shared.closed.load(Ordering::Acquire) && Arc::strong_count(&shared) == 2 {
                 self.capture = None;
+                self.mic_badge("Piplo Call");
             }
         }
         if self.call.is_some() && self.audio_changed() {
             return;
+        }
+        if let Some(result) = self
+            .desktop_readback
+            .as_ref()
+            .and_then(|pending| pending.result())
+            .map(str::to_owned)
+        {
+            self.desktop_readback = None;
+            self.message(&result);
+            self.speak(&result);
         }
         if !self.audio_changed()
             && let Some(io) = &mut self.voice_io
@@ -916,6 +994,7 @@ impl State {
 
     fn begin_turn(&mut self, id: u64) {
         self.onset = id;
+        self.desktop_readback = None;
         let keep_approval = self
             .call
             .as_mut()
@@ -1040,6 +1119,11 @@ define_class!(
         }
         #[unsafe(method(sleep:))]
         fn sleep(&self, _: &NSNotification) { self.ivars().borrow_mut().stop(); }
+        #[unsafe(method(resignKey:))]
+        fn resign_key(&self, _: &NSNotification) {
+            let mut state = self.ivars().borrow_mut();
+            if state.call.is_none() { state.stop(); }
+        }
         #[unsafe(method(typed:))]
         fn typed(&self, _: &AnyObject) {
             let mut s = self.ivars().borrow_mut();
@@ -1177,6 +1261,10 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             // SAFETY: Create, use, and release the synthesizer on the main thread.
             speech: call_idle.map(|_| unsafe { AVSpeechSynthesizer::new() }),
             voice_io: None,
+            desktop_readback: None,
+            call_status_item: call_idle.map(|_| {
+                NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength)
+            }),
             speech_until: None,
             speech_tail: None,
         };
@@ -1216,6 +1304,25 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
                 commands.addItem(&toggle);
                 menu.addItem(&entry);
                 app.setMainMenu(Some(&menu));
+                let status_menu = NSMenu::new(mtm);
+                for (title, action) in [
+                    ("Start / End Call", sel!(toggleCall:)),
+                    ("Stop", sel!(stop:)),
+                ] {
+                    let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &ns(title),
+                        Some(action),
+                        &ns(""),
+                    );
+                    item.setTarget(Some(&owner));
+                    status_menu.addItem(&item);
+                }
+                let state = owner.ivars().borrow();
+                if let Some(item) = &state.call_status_item {
+                    item.setMenu(Some(&status_menu));
+                }
+                state.mic_badge("Piplo Call");
             }
             for (title, pos, action) in [
                 ("Session mic", at(134., 44., 115., 32.), sel!(listen:)),
@@ -1258,7 +1365,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             );
             window_notifications.addObserver_selector_name_object(
                 &owner,
-                sel!(sleep:),
+                sel!(resignKey:),
                 Some(NSWindowDidResignKeyNotification),
                 Some(&window),
             );
@@ -1280,6 +1387,9 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             window_notifications.removeObserver(&owner);
         }
         owner.ivars().borrow_mut().stop();
+        if let Some(item) = owner.ivars().borrow_mut().call_status_item.take() {
+            NSStatusBar::systemStatusBar().removeStatusItem(&item);
+        }
         window.orderOut(None);
         0
     })

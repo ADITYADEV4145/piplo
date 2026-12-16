@@ -5,6 +5,7 @@ mod action_fixture;
 mod ax;
 mod capture;
 mod cloud_planner;
+mod desktop_call;
 mod fixture;
 mod guide;
 mod local_planner;

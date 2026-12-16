@@ -10,6 +10,10 @@ license.workspace = true
 piplo-core = { path = "../piplo-core" }
 piplo-fixtures = { path = "../piplo-fixtures" }
 piplo-runtime = { path = "../piplo-runtime" }
+url = "=2.5.9"
+
+[dev-dependencies]
+piplo-speech = { path = "../piplo-speech" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 piplo-actions = { path = "../piplo-actions" }
@@ -37,7 +41,7 @@ objc2-core-media = { version = "=0.3.2", default-features = false, features = ["
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication",
+    "std", "block2", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication",
     "NSButton", "NSCell", "NSClipView", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
     "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSPanel", "NSParagraphStyle", "NSResponder",
     "NSRunningApplication", "NSScreen", "NSScrollView", "NSSecureTextField", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
@@ -45,7 +49,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
+    "std", "NSArray", "NSBundle", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
     "NSNotification", "NSProcessInfo", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [

@@ -5,6 +5,8 @@
 #[cfg(any(target_os = "macos", test))]
 mod demo;
 #[cfg(any(target_os = "macos", test))]
+mod desktop_intent;
+#[cfg(any(target_os = "macos", test))]
 mod metrics;
 
 #[cfg(target_os = "macos")]

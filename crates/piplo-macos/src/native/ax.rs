@@ -3,8 +3,8 @@ use objc2_application_services::{
     AXValueType,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFString,
-    CFType, CGPoint, CGSize, kCFRunLoopDefaultMode,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRange, CFRetained, CFRunLoop,
+    CFString, CFType, CGPoint, CGSize, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer,
@@ -453,6 +453,126 @@ fn attribute(node: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
         return None;
     }
     Some(unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) })
+}
+
+fn call_ax(pid: i32) -> Option<CFRetained<AXUIElement>> {
+    if !trusted(false) {
+        return None;
+    }
+    // SAFETY: Use a short IPC timeout and only query the caller's observed foreground PID.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    (unsafe { app.set_messaging_timeout(0.035) } == AXError::Success).then_some(app)
+}
+
+pub(super) fn window_text(pid: i32, key: &'static str) -> Option<String> {
+    let app = call_ax(pid)?;
+    let window = attribute(&app, "AXFocusedWindow")?
+        .downcast::<AXUIElement>()
+        .ok()?;
+    text(&window, key)
+}
+
+pub(super) struct TextPreview {
+    element: CFRetained<AXUIElement>,
+    before: String,
+    range: (usize, usize),
+    after: String,
+    insert: String,
+}
+
+impl TextPreview {
+    pub(super) fn observe(pid: i32, insert: String) -> Option<Self> {
+        let (element, before, range) = focused_text(pid)?;
+        let units = before.encode_utf16().collect::<Vec<_>>();
+        let end = range.0.checked_add(range.1)?;
+        let mut after = String::from_utf16(units.get(..range.0)?).ok()?;
+        after.push_str(&insert);
+        after.push_str(&String::from_utf16(units.get(end..)?).ok()?);
+        Some(Self {
+            element,
+            before,
+            range,
+            after,
+            insert,
+        })
+    }
+
+    pub(super) fn insert(
+        &self,
+        pid: i32,
+        fresh: impl FnOnce() -> bool,
+    ) -> Result<(), &'static str> {
+        let (element, before, range) =
+            focused_text(pid).ok_or("The text field is no longer available.")?;
+        let original: &CFType = self.element.as_ref();
+        let current: &CFType = element.as_ref();
+        let same = original == current;
+        if !same || before != self.before || range != self.range || !fresh() || !trusted(false) {
+            return Err("The focused field or selection changed. No text inserted.");
+        }
+        // SAFETY: A single explicit selection replacement on the freshly rechecked text field.
+        let status = unsafe {
+            element.set_attribute_value(
+                &CFString::from_str("AXSelectedText"),
+                &CFString::from_str(&self.insert),
+            )
+        };
+        if status != AXError::Success {
+            return Err("The focused field rejected the insertion.");
+        }
+        if read_field_value(&element).as_deref() != Some(&self.after) {
+            return Err("Text insertion requested, but readback did not match. Not retrying.");
+        }
+        Ok(())
+    }
+}
+
+fn read_field_value(element: &AXUIElement) -> Option<String> {
+    let value = attribute(element, "AXValue")?.downcast::<CFString>().ok()?;
+    (value.length() <= 16_384).then(|| value.to_string())
+}
+
+fn focused_text(pid: i32) -> Option<(CFRetained<AXUIElement>, String, (usize, usize))> {
+    let app = call_ax(pid)?;
+    let element = attribute(&app, "AXFocusedUIElement")?
+        .downcast::<AXUIElement>()
+        .ok()?;
+    if !matches!(
+        text(&element, "AXRole").as_deref(),
+        Some("AXTextArea" | "AXTextField")
+    ) || text(&element, "AXSubrole").as_deref() == Some("AXSecureTextField")
+    {
+        return None;
+    }
+    let mut settable = 0;
+    // SAFETY: The output is a valid Boolean and the selection must be writable.
+    if unsafe {
+        element.is_attribute_settable(
+            &CFString::from_str("AXSelectedText"),
+            NonNull::from(&mut settable),
+        )
+    } != AXError::Success
+        || settable == 0
+    {
+        return None;
+    }
+    let range = attribute(&element, "AXSelectedTextRange")?
+        .downcast::<AXValue>()
+        .ok()?;
+    let mut output = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: The output has the ABI indicated by AXValueType::CFRange.
+    if !unsafe { range.value(AXValueType::CFRange, NonNull::from(&mut output).cast()) } {
+        return None;
+    }
+    let selection = (
+        usize::try_from(output.location).ok()?,
+        usize::try_from(output.length).ok()?,
+    );
+    let value = read_field_value(&element)?;
+    Some((element, value, selection))
 }
 
 fn text(node: &AXUIElement, name: &str) -> Option<String> {
