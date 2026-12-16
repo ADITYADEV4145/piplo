@@ -2,7 +2,7 @@
 
 ## Hands-free Call mode
 
-`piplo-desktop --call` opens a hands-free synthetic report fixture with an opt-in continuous microphone, macOS spoken status, configurable idle timeout, and one-turn approvals. Offline is the default; the optional local model uses the qualified P05 configuration, and Hybrid/Cloud still preview outgoing fields and require separate consent to send and to act. Apple voice-processing I/O keeps the mic open during replies; speech onset stops playback and invalidates in-flight work. If voice processing is unavailable at startup, the indicator reports gated fallback, with lexical Stop still live during replies. Follow the [Mac checklist](call-mac-verification.md) for physical verification.
+`piplo-desktop --call` supports hands-free app launch/switch/quit, HTTPS browsing and search, Finder folders, foreground inspection, scoped TextEdit insertion, and the existing report fixture. Mutations require one-turn spoken approval and independent readback before success is announced. Offline is the default; the optional P05 model remains scoped to report selection. Apple voice-processing I/O keeps the mic open during replies when available; the UI identifies gated fallback. `--mic-check` reports capture levels, voice boundaries, and local transcripts without performing desktop actions. The reported Mac run fell back after Core Audio error `-10875`; the cause of the missing transcript has not been verified. Follow the [Mac checklist](call-mac-verification.md) to verify physical capture and desktop actions.
 
 ## P08 — Performance, reliability and release
 
