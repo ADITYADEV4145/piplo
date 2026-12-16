@@ -108,6 +108,108 @@ fn stage(session: &mut Session, proposal: Proposal, fixture: &Fixture, now: Inst
 }
 
 #[test]
+fn background_ax_rechecks_the_destination_and_consumes_delivery_once() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    fixture.apply = false;
+    fixture.state.focused = false;
+    let mut other = Fixture::new(now);
+    other.state.scope.window.id += 1;
+    let proposal = Proposal::december(&fixture.state, now);
+    assert_eq!(
+        Session::new(SCOPE, now).stage(proposal, &fixture.state, now),
+        Err(Denial::Focus)
+    );
+    let mut session = Session::background_ax(SCOPE, now);
+    let token = stage(&mut session, proposal, &fixture, now);
+    let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+    assert_eq!(
+        session.confirm_deferred(receipt, &other.state, now),
+        Err(Denial::Scope)
+    );
+    fixture.state.authorized = false;
+    assert_eq!(
+        session.confirm_deferred(receipt, &fixture.state, now),
+        Err(Denial::Permission)
+    );
+    fixture.state.authorized = true;
+    assert_eq!(
+        session.confirm_deferred(receipt, &fixture.state, now),
+        Ok(())
+    );
+    assert_eq!(
+        session.confirm_deferred(receipt, &fixture.state, now),
+        Err(Denial::Approval)
+    );
+    fixture.apply(proposal.operation);
+    assert_eq!(
+        session.poll(&fixture, now),
+        Progress::Verified {
+            receipt,
+            observed: proposal.expected,
+            stopped: false
+        }
+    );
+    assert_eq!(fixture.submissions, [(proposal.operation, receipt)]);
+    assert_eq!(fixture.mutations, 1);
+    assert_eq!(other.mutations, 0);
+    assert!(other.submissions.is_empty());
+}
+
+#[test]
+fn canceled_deferred_dispatch_never_mutates_even_with_a_late_reply() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    fixture.apply = false;
+    let proposal = Proposal::december(&fixture.state, now);
+    let mut session = Session::background_ax(SCOPE, now);
+    let token = stage(&mut session, proposal, &fixture, now);
+    let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+    assert_eq!(session.cancel(), Progress::InFlight(receipt));
+    assert!(!session.acknowledge(SCOPE, receipt));
+    assert_eq!(
+        session.confirm_deferred(receipt, &fixture.state, now),
+        Err(Denial::Canceled)
+    );
+    fixture.state.sampled = now + VERIFY_TIMEOUT;
+    assert_eq!(
+        session.poll(&fixture, fixture.state.sampled),
+        Progress::Uncertain(receipt)
+    );
+    assert_eq!(fixture.mutations, 0);
+    assert_eq!(fixture.submissions, [(proposal.operation, receipt)]);
+}
+
+#[test]
+fn duplicate_delayed_ack_and_claimed_success_cannot_verify_or_enqueue_work() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    fixture.apply = false;
+    let proposal = Proposal::december(&fixture.state, now);
+    let mut session = Session::new(SCOPE, now);
+    let token = stage(&mut session, proposal, &fixture, now);
+    let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+    let later = now + Duration::from_millis(100);
+    fixture.state.sampled = later;
+    assert_eq!(session.poll(&fixture, later), Progress::InFlight(receipt));
+    let mut wrong_scope = SCOPE;
+    wrong_scope.generation += 1;
+    assert!(!session.acknowledge(wrong_scope, receipt));
+    assert!(session.acknowledge(SCOPE, receipt));
+    assert!(!session.acknowledge(SCOPE, receipt));
+    assert_eq!(session.poll(&fixture, later), Progress::InFlight(receipt));
+    assert_eq!(
+        session.dispatch(token, &mut fixture, later),
+        Err(Denial::Busy)
+    );
+    fixture.state.authorized = false;
+    assert_eq!(session.poll(&fixture, later), Progress::Uncertain(receipt));
+    assert!(!session.acknowledge(SCOPE, receipt));
+    assert_eq!(fixture.submissions, [(proposal.operation, receipt)]);
+    assert_eq!(fixture.mutations, 0);
+}
+
+#[test]
 fn blocks_risky_and_unknown_requests_and_revokes_the_previous_approval() {
     let now = Instant::now();
     let mut fixture = Fixture::new(now);

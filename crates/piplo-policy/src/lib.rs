@@ -85,6 +85,8 @@ struct Flight {
     pending: Pending,
     receipt: Receipt,
     deadline: Instant,
+    deferred_claimed: bool,
+    acknowledged: bool,
 }
 
 struct Undo {
@@ -95,6 +97,7 @@ struct Undo {
 /// One owner serializes all calls including cancel, takeover, admission and dispatch.
 pub struct Session {
     scope: Scope,
+    background_ax: bool,
     deadline: Instant,
     canceled: bool,
     serial: u64,
@@ -112,6 +115,7 @@ impl Session {
     pub fn new(scope: Scope, now: Instant) -> Self {
         Self {
             scope,
+            background_ax: false,
             deadline: now + SESSION_TIMEOUT,
             canceled: false,
             serial: 0,
@@ -124,6 +128,65 @@ impl Session {
             filter_attempts: 0,
             retry: None,
         }
+    }
+
+    pub fn background_ax(scope: Scope, now: Instant) -> Self {
+        Self {
+            background_ax: true,
+            ..Self::new(scope, now)
+        }
+    }
+
+    pub fn confirm_deferred(
+        &mut self,
+        receipt: Receipt,
+        actual: &Snapshot,
+        now: Instant,
+    ) -> Result<(), Denial> {
+        if self.canceled {
+            return Err(Denial::Canceled);
+        }
+        let flight = self
+            .flight
+            .as_ref()
+            .filter(|flight| flight.receipt == receipt && !flight.deferred_claimed)
+            .ok_or(Denial::Approval)?;
+        if !self.background_ax {
+            return Err(Denial::Unsupported);
+        }
+        if now >= flight.deadline || now >= flight.pending.proposal.expires {
+            return Err(Denial::Expired);
+        }
+        self.check_state(actual, now)?;
+        if !unchanged(flight.pending.before, actual) {
+            return Err(Denial::Changed);
+        }
+        match flight.pending.proposal.operation {
+            Operation::SetFilter(_) if actual.filter_enabled => Ok(()),
+            Operation::SetFilter(_) => Err(Denial::Disabled),
+            Operation::ActivateElement(id) if actual.latest_draft() == Ok(id) => Ok(()),
+            Operation::ActivateElement(_) => Err(Denial::Changed),
+            _ => Err(Denial::Unsupported),
+        }?;
+        if let Some(flight) = self.flight.as_mut() {
+            flight.deferred_claimed = true;
+        }
+        Ok(())
+    }
+
+    /// An ACK is only transport telemetry; it cannot complete an operation or permit another one.
+    pub fn acknowledge(&mut self, scope: Scope, receipt: Receipt) -> bool {
+        if scope != self.scope || self.canceled {
+            return false;
+        }
+        let Some(flight) = self
+            .flight
+            .as_mut()
+            .filter(|flight| flight.receipt == receipt)
+        else {
+            return false;
+        };
+        !std::mem::replace(&mut flight.acknowledged, true)
     }
 
     pub fn cancel(&mut self) -> Progress {
@@ -232,6 +295,8 @@ impl Session {
                     pending,
                     receipt,
                     deadline: (now + VERIFY_TIMEOUT).min(self.deadline),
+                    deferred_claimed: false,
+                    acknowledged: false,
                 });
                 Ok(receipt)
             }
@@ -296,7 +361,10 @@ impl Session {
                 }
                 Expected::Focused | Expected::StateRead => false,
             };
-        if state.revision > before.revision && postcondition {
+        if state.revision > before.revision
+            && postcondition
+            && (!self.background_ax || flight.deferred_claimed)
+        {
             if !self.canceled {
                 self.mark_observed(proposal.purpose);
                 match proposal.purpose {
@@ -365,7 +433,7 @@ impl Session {
         if !state.authorized {
             return Err(Denial::Permission);
         }
-        if !state.focused {
+        if !self.background_ax && !state.focused {
             return Err(Denial::Focus);
         }
         if now
@@ -387,6 +455,14 @@ impl Session {
         }
         if now >= proposal.expires || proposal.expires > now + PROPOSAL_TTL {
             return Err(Denial::Expired);
+        }
+        if self.background_ax
+            && !matches!(
+                proposal.operation,
+                Operation::SetFilter(_) | Operation::ActivateElement(_) | Operation::ReadState
+            )
+        {
+            return Err(Denial::Unsupported);
         }
         match (
             proposal.purpose,

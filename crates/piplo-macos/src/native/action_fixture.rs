@@ -1,14 +1,14 @@
-use super::ax::ChangeWatch;
+use super::ax::{ChangeWatch, press_fixture, trusted};
 use crate::FixtureMode;
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent, NSEventModifierFlags,
-    NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView, NSWindow,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
+    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView,
+    NSWindow, NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -135,9 +135,77 @@ struct Fixture {
     foreground_drive: bool,
     click_confirmation: Option<ClickTarget>,
     drive_button: LocalButton,
+    background_ax: bool,
+    ax_admission: Option<AxAdmission>,
+}
+
+struct AxAdmission {
+    button: Retained<NSButton>,
+    operation: Operation,
+    receipt: Receipt,
 }
 
 impl Fixture {
+    fn submit_ax(&mut self, operation: Operation, receipt: Receipt) -> Submission {
+        if self.ax_admission.is_some()
+            || !matches!(
+                operation,
+                Operation::SetFilter(_) | Operation::ActivateElement(_)
+            )
+        {
+            return Submission::Rejected;
+        }
+        let Some(controller) = self.window.ivars().borrow().as_ref().and_then(Weak::load) else {
+            return Submission::Rejected;
+        };
+        let Some(root) = self.window.contentView() else {
+            return Submission::Rejected;
+        };
+        let scope = self.read_state().scope;
+        let identifier = format!("piplo-approved-{}-{}", scope.generation, receipt.serial);
+        let control = button(
+            &root,
+            "AX executing approved step",
+            412.,
+            63.,
+            self.window.mtm(),
+        );
+        control.setAccessibilityIdentifier(Some(&ns(&identifier)));
+        // SAFETY: The owned controller implements this one-argument AppKit action.
+        unsafe {
+            control.setTarget(Some(&controller));
+            control.setAction(Some(sel!(applyAx:)));
+        }
+        self.ax_admission = Some(AxAdmission {
+            button: control,
+            operation,
+            receipt,
+        });
+        if press_fixture(scope.window, identifier, move || {
+            DispatchQueue::main().exec_async(move || {
+                let controller =
+                    FIXTURE_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Weak::load));
+                if let Some(controller) = controller
+                    && let Some(session) = controller.ivars().borrow_mut().session.as_mut()
+                {
+                    session.acknowledge(scope, receipt);
+                }
+            });
+        })
+        .is_err()
+        {
+            self.disarm_ax();
+            return Submission::Rejected;
+        }
+        Submission::Submitted
+    }
+
+    fn disarm_ax(&mut self) {
+        if let Some(admission) = self.ax_admission.take() {
+            admission.button.removeFromSuperview();
+        }
+    }
+
     fn click_target(&self, id: DocumentId) -> Option<ClickTarget> {
         let index = ROWS.iter().position(|row| row.0 == id)?;
         let view = &self.rows[index];
@@ -294,6 +362,7 @@ impl FixtureCapability for Fixture {
             focused: self.window.isKeyWindow()
                 && NSApplication::sharedApplication(self.window.mtm()).isActive(),
             authorized: scope.window.id != 0
+                && (!self.background_ax || trusted(false))
                 && filter.is_some()
                 && coherent
                 && (tag == 0 || opened.is_some()),
@@ -317,7 +386,16 @@ impl FixtureCapability for Fixture {
         }
     }
 
-    fn submit(&mut self, operation: Operation, _: Receipt) -> Submission {
+    fn submit(&mut self, operation: Operation, receipt: Receipt) -> Submission {
+        if self.background_ax {
+            return self.submit_ax(operation, receipt);
+        }
+        self.apply_operation(operation)
+    }
+}
+
+impl Fixture {
+    fn apply_operation(&mut self, operation: Operation) -> Submission {
         match operation {
             Operation::SetFilter(filter) => {
                 if self.read_state().filter != filter {
@@ -398,6 +476,7 @@ impl State {
 
     fn stop(&mut self, started: Instant, reason: &str) -> Option<u128> {
         self.fixture.drive_button.release();
+        self.fixture.disarm_ax();
         let session = self.session.as_mut()?;
         let progress = session.cancel();
         let inhibit = started.elapsed().as_nanos();
@@ -428,7 +507,11 @@ impl State {
         self.verified = None;
         let state = self.fixture.read_state();
         let now = Instant::now();
-        self.session = Some(Session::new(state.scope, now));
+        self.session = Some(if self.fixture.background_ax {
+            Session::background_ax(state.scope, now)
+        } else {
+            Session::new(state.scope, now)
+        });
         let proposal = match text.trim() {
             _ if is_fixture_request(text) => Proposal::december(&state, now),
             "Focus fixture" => Proposal::new(
@@ -564,6 +647,7 @@ impl State {
     }
 
     fn dismiss_timer(&mut self) {
+        self.fixture.disarm_ax();
         if let Some(timer) = self.timer.take() {
             timer.invalidate();
         }
@@ -656,9 +740,38 @@ define_class!(
 
         #[unsafe(method(focusLost:))]
         fn focus_lost(&self, _: &NSNotification) {
-            if let Ok(mut state) = self.ivars().try_borrow_mut() {
+            if let Ok(mut state) = self.ivars().try_borrow_mut() && !state.fixture.background_ax {
                 state.stop(Instant::now(), "Stopped: focus or session changed");
             }
+        }
+
+        #[unsafe(method(sleep:))]
+        fn sleep(&self, _: &NSNotification) {
+            if let Ok(mut state) = self.ivars().try_borrow_mut() {
+                state.stop(Instant::now(), "Stopped: system sleeping");
+            }
+        }
+
+        #[unsafe(method(applyAx:))]
+        fn apply_ax(&self, sender: &NSButton) {
+            let mut state = self.ivars().borrow_mut();
+            let Some(admission) = state.fixture.ax_admission.as_ref() else { return };
+            if !std::ptr::eq(sender, &*admission.button) {
+                return;
+            }
+            let (operation, receipt) = (admission.operation, admission.receipt);
+            state.fixture.disarm_ax();
+            let actual = state.fixture.read_state();
+            if state.session.as_mut().is_none_or(|session| {
+                session.confirm_deferred(receipt, &actual, Instant::now()).is_err()
+            }) {
+                return;
+            }
+            let _ = state.fixture.apply_operation(operation);
+            let window = state.fixture.window.clone();
+            drop(state);
+            // SAFETY: Signal a layout change for this exact, owned fixture window.
+            unsafe { NSAccessibilityPostNotification(&window, NSAccessibilityLayoutChangedNotification) };
         }
 
         #[unsafe(method(poll:))]
@@ -992,6 +1105,11 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
     autoreleasepool(|_| {
         let scripted = matches!(mode, FixtureMode::Scripted);
         let foreground_drive = matches!(mode, FixtureMode::ForegroundDrive);
+        let background_ax = matches!(mode, FixtureMode::BackgroundAx);
+        if background_ax && !trusted(false) {
+            eprintln!("Background fixture mode requires Accessibility permission; no fallback");
+            return 1;
+        }
         let app = NSApplication::sharedApplication(mtm);
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return 1;
@@ -1005,7 +1123,9 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
                 backing: NSBackingStoreType::Buffered,
                 defer: false]
         };
-        window.setTitle(&ns(if foreground_drive {
+        window.setTitle(&ns(if background_ax {
+            "Piplo · Background AX fixture (synthetic data)"
+        } else if foreground_drive {
             "Piplo · Foreground Drive fixture (synthetic data)"
         } else {
             "Piplo · Verified action fixture (synthetic data)"
@@ -1069,6 +1189,8 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
             foreground_drive,
             click_confirmation: None,
             drive_button: LocalButton::default(),
+            background_ax,
+            ax_admission: None,
         };
         fixture.reset();
         fixture.reorder();
@@ -1121,7 +1243,7 @@ pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
             );
             workspace.addObserver_selector_name_object(
                 &controller,
-                sel!(focusLost:),
+                sel!(sleep:),
                 Some(NSWorkspaceWillSleepNotification),
                 None,
             );

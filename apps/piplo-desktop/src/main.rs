@@ -8,9 +8,10 @@ fn main() -> std::process::ExitCode {
                 (None, None) => piplo_macos::FixtureMode::Semantic,
                 (Some("--scripted"), None) => piplo_macos::FixtureMode::Scripted,
                 (Some("--foreground-drive"), None) => piplo_macos::FixtureMode::ForegroundDrive,
+                (Some("--background-ax"), None) => piplo_macos::FixtureMode::BackgroundAx,
                 _ => {
                     eprintln!(
-                        "Usage: piplo-desktop --action-fixture [--scripted | --foreground-drive]"
+                        "Usage: piplo-desktop --action-fixture [--scripted | --foreground-drive | --background-ax]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }

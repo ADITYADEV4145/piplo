@@ -25,6 +25,7 @@ pub enum FixtureMode {
     Semantic,
     Scripted,
     ForegroundDrive,
+    BackgroundAx,
 }
 
 #[cfg(target_os = "macos")]

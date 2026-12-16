@@ -144,6 +144,80 @@ fn watch_changes(window: Window, canceled: &AtomicBool, wake: impl Fn()) {
     drop(observer);
 }
 
+pub(super) fn press_fixture(
+    window: Window,
+    identifier: String,
+    acknowledged: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("piplo-fixture-ax-press".into())
+        .spawn(move || perform_fixture_press(window, &identifier, acknowledged))?;
+    Ok(())
+}
+
+fn perform_fixture_press(window: Window, identifier: &str, acknowledged: impl FnOnce()) {
+    if !trusted(false) || i32::try_from(std::process::id()) != Ok(window.pid) {
+        return;
+    }
+    let deadline = Instant::now() + BUDGET;
+    // SAFETY: The fixed PID above is this process, never a caller-selected application.
+    let app = unsafe { AXUIElement::new_application(window.pid) };
+    // SAFETY: Bound every request before issuing AX IPC.
+    if unsafe { app.set_messaging_timeout(0.035) } != AXError::Success {
+        return;
+    }
+    let Some(windows) = indexed_attribute(&app, "AXWindows", 2) else {
+        return;
+    };
+    if windows.len() != 1 {
+        return;
+    }
+    let Some(target) = windows
+        .iter()
+        .next()
+        .and_then(|item| item.downcast::<AXUIElement>().ok())
+    else {
+        return;
+    };
+    if bounds(&target).and_then(|b| window_id(window.pid, b)) != Some(window.id) {
+        return;
+    }
+    let Some(controls) = children(&target, 32) else {
+        return;
+    };
+    if controls.len() >= 32 {
+        return;
+    }
+    let mut selected = None;
+    for control in controls.iter() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        let Ok(control) = control.downcast::<AXUIElement>() else {
+            continue;
+        };
+        if text(&control, "AXIdentifier").as_deref() == Some(identifier)
+            && selected.replace(control).is_some()
+        {
+            return;
+        }
+    }
+    if let Some(control) = selected
+        && Instant::now() < deadline
+        && text(&control, "AXRole").as_deref() == Some("AXButton")
+        && attribute(&control, "AXEnabled")
+            .and_then(|value| value.downcast::<CFBoolean>().ok())
+            .is_some_and(|value| value.value())
+        && trusted(false)
+        && Instant::now() < deadline
+    {
+        // SAFETY: Only the fixed, fixture-owned, receipt-specific button admits this AXPress.
+        if unsafe { control.perform_action(&CFString::from_str("AXPress")) } == AXError::Success {
+            acknowledged();
+        }
+    }
+}
+
 fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>>) {
     let publish = |value| {
         if !canceled.load(Ordering::Relaxed)
@@ -391,11 +465,19 @@ fn text(node: &AXUIElement, name: &str) -> Option<String> {
 }
 
 fn children(node: &AXUIElement, limit: usize) -> Option<CFRetained<CFArray<CFType>>> {
+    indexed_attribute(node, "AXChildren", limit)
+}
+
+fn indexed_attribute(
+    node: &AXUIElement,
+    name: &str,
+    limit: usize,
+) -> Option<CFRetained<CFArray<CFType>>> {
     let mut values = ptr::null();
     // SAFETY: The documented children attribute returns a bounded +1 array on success.
     let status = unsafe {
         node.copy_attribute_values(
-            &CFString::from_str("AXChildren"),
+            &CFString::from_str(name),
             0,
             limit as isize,
             NonNull::from(&mut values),
