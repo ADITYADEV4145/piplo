@@ -156,8 +156,9 @@ impl Action {
                 }
                 let configuration = NSWorkspaceOpenConfiguration::configuration();
                 configuration.setActivates(true);
+                let url = file_url(&app.path)?;
                 workspace.openApplicationAtURL_configuration_completionHandler(
-                    &file_url(&app.path)?,
+                    &url,
                     &configuration,
                     None,
                 );
