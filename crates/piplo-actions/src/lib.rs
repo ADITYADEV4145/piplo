@@ -17,6 +17,24 @@ pub enum Filter {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixtureNote {
+    ReviewDecember,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportPage {
+    First,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReportControls {
+    pub note: Option<FixtureNote>,
+    pub page: Option<ReportPage>,
+    pub selected: Option<DocumentId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Row {
     pub document: DocumentId,
     pub december: bool,
@@ -35,6 +53,7 @@ pub struct Snapshot {
     pub user_epoch: u64,
     pub filter: Filter,
     pub opened: Option<DocumentId>,
+    pub controls: ReportControls,
     pub rows: Vec<Row>,
 }
 
@@ -82,8 +101,34 @@ pub enum SelectionError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    FocusWindow,
+    ActivateElement(DocumentId),
     SetFilter(Filter),
-    OpenDraft(DocumentId),
+    InsertText(FixtureNote),
+    Scroll(ReportPage),
+    SelectRow(DocumentId),
+    ReadState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Window,
+    Filter,
+    Note,
+    ReportList,
+    Row(DocumentId),
+}
+
+impl Operation {
+    pub const fn target(self) -> Target {
+        match self {
+            Self::FocusWindow | Self::ReadState => Target::Window,
+            Self::ActivateElement(id) | Self::SelectRow(id) => Target::Row(id),
+            Self::SetFilter(_) => Target::Filter,
+            Self::InsertText(_) => Target::Note,
+            Self::Scroll(_) => Target::ReportList,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +136,25 @@ pub enum Purpose {
     FilterReports,
     OpenLatestDraft,
     RestoreFilter,
+    InspectFixture,
+    EditFixtureNote,
+    BrowseReports,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockedCategory {
+    Send,
+    Payment,
+    Destructive,
+    Permissions,
+    Credentials,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Allowlisted(Proposal),
+    Blocked(BlockedCategory),
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +167,11 @@ pub enum Retry {
 pub enum Expected {
     Filter(Filter),
     Document(DocumentId),
+    Focused,
+    Note(FixtureNote),
+    Page(ReportPage),
+    Selected(DocumentId),
+    StateRead,
 }
 
 impl Expected {
@@ -110,6 +179,11 @@ impl Expected {
         match self {
             Self::Filter(filter) => state.filter == filter,
             Self::Document(document) => state.opened == Some(document),
+            Self::Focused => state.focused,
+            Self::Note(note) => state.controls.note == Some(note),
+            Self::Page(page) => state.controls.page == Some(page),
+            Self::Selected(document) => state.controls.selected == Some(document),
+            Self::StateRead => true,
         }
     }
 }
@@ -143,7 +217,7 @@ impl Proposal {
             snapshot,
             now,
             Purpose::OpenLatestDraft,
-            Operation::OpenDraft(document),
+            Operation::ActivateElement(document),
             Expected::Document(document),
             Retry::Never,
         ))
@@ -160,7 +234,7 @@ impl Proposal {
         )
     }
 
-    fn new(
+    pub fn new(
         snapshot: &Snapshot,
         now: Instant,
         purpose: Purpose,

@@ -3,8 +3,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
-    NSEventModifierFlags, NSEventType, NSRunningApplication, NSTextField, NSView, NSWindow,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView,
+    NSWindow, NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -12,8 +12,8 @@ use objc2_foundation::{
     NSString, NSTimer,
 };
 use piplo_actions::{
-    DocumentId, Expected, Filter, FixtureCapability, Operation, Proposal, Receipt, Row, Snapshot,
-    Submission, is_fixture_request,
+    DocumentId, Expected, Filter, FixtureCapability, FixtureNote, Operation, Proposal, Purpose,
+    Receipt, ReportControls, ReportPage, Retry, Row, Snapshot, Submission, is_fixture_request,
 };
 use piplo_perception::{Scope, Window};
 use piplo_policy::{Denial, Progress, Session, Staged};
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 const REQUEST: &str = "Filter reports to December and open the latest draft";
 const TRIALS: usize = 30;
+const NOTE: &str = "Review December reports";
+const PAGE_OFFSET: f64 = 20.;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -70,6 +72,9 @@ struct Fixture {
     rows: [Retained<NSTextField>; ROWS.len()],
     document: Retained<NSTextField>,
     filter: Retained<NSTextField>,
+    note: Retained<NSTextField>,
+    selection: Retained<NSTextField>,
+    list: Retained<NSScrollView>,
     scope: Scope,
     revision: u64,
     user_epoch: u64,
@@ -92,14 +97,30 @@ impl Fixture {
         self.set_filter(Filter::All);
         self.document.setTag(0);
         self.document.setStringValue(&ns("Open document: none"));
+        self.note.setStringValue(&ns(""));
+        self.selection.setStringValue(&ns("Selected: none"));
+        self.selection.setTag(0);
+        self.scroll(ReportPage::First);
         self.revision += 1;
+    }
+
+    fn scroll(&self, page: ReportPage) {
+        let clip = self.list.contentView();
+        clip.scrollToPoint(NSPoint::new(
+            0.,
+            match page {
+                ReportPage::First => PAGE_OFFSET,
+                ReportPage::Last => 0.,
+            },
+        ));
+        self.list.reflectScrolledClipView(&clip);
     }
 
     fn reorder(&mut self) {
         self.rotation = (self.rotation + 1) % ROWS.len();
         for (index, row) in self.rows.iter().enumerate() {
             let slot = (index + self.rotation) % ROWS.len();
-            row.setFrame(rect(18., 213. - 28. * slot as f64, 540., 22.));
+            row.setFrame(rect(0., 77. - 26. * slot as f64, 540., 22.));
         }
         self.revision += 1;
     }
@@ -150,6 +171,14 @@ impl FixtureCapability for Fixture {
             .map(|row| row.0);
         let mut scope = self.scope;
         scope.window.id = u32::try_from(self.window.windowNumber()).unwrap_or(0);
+        let selected = ROWS
+            .iter()
+            .find(|(id, _, _, _)| {
+                self.selection.tag() == id.0 as isize
+                    && self.selection.stringValue().to_string() == format!("Selected: #{}", id.0)
+            })
+            .map(|row| row.0);
+        let y = self.list.contentView().bounds().origin.y;
         Snapshot {
             scope,
             revision: self.revision,
@@ -164,6 +193,18 @@ impl FixtureCapability for Fixture {
             filter_enabled: self.filter.isEnabled(),
             filter: filter.unwrap_or(Filter::All),
             opened,
+            controls: ReportControls {
+                note: (self.note.stringValue().to_string() == NOTE)
+                    .then_some(FixtureNote::ReviewDecember),
+                page: if y == PAGE_OFFSET {
+                    Some(ReportPage::First)
+                } else if y == 0. {
+                    Some(ReportPage::Last)
+                } else {
+                    None
+                },
+                selected,
+            },
             rows: rows.into_iter().map(|(_, _, row)| row).collect(),
         }
     }
@@ -176,7 +217,7 @@ impl FixtureCapability for Fixture {
                     self.reorder();
                 }
             }
-            Operation::OpenDraft(document) => {
+            Operation::ActivateElement(document) => {
                 let Some((id, name, _, _)) = ROWS.iter().find(|row| row.0 == document) else {
                     return Submission::Rejected;
                 };
@@ -185,6 +226,27 @@ impl FixtureCapability for Fixture {
                     .setStringValue(&ns(&format!("Open document: {name}")));
                 self.revision += 1;
             }
+            Operation::InsertText(FixtureNote::ReviewDecember) if self.note.isEnabled() => {
+                self.note.setStringValue(&ns(NOTE));
+                self.revision += 1;
+            }
+            Operation::Scroll(page) => {
+                self.scroll(page);
+                self.revision += 1;
+            }
+            Operation::SelectRow(id)
+                if self
+                    .read_state()
+                    .rows
+                    .iter()
+                    .any(|row| row.document == id && row.enabled) =>
+            {
+                self.selection.setTag(id.0 as isize);
+                self.selection
+                    .setStringValue(&ns(&format!("Selected: #{}", id.0)));
+                self.revision += 1;
+            }
+            _ => return Submission::Rejected,
         }
         Submission::Submitted
     }
@@ -241,10 +303,6 @@ impl State {
             self.message("Wait for the in-flight action to reconcile");
             return;
         }
-        if !is_fixture_request(text) {
-            self.message("This fixture accepts only the December report journey");
-            return;
-        }
         self.clear_proposal();
         self.undo.setEnabled(false);
         self.fixture.scope.generation += 1;
@@ -252,7 +310,62 @@ impl State {
         let state = self.fixture.read_state();
         let now = Instant::now();
         self.session = Some(Session::new(state.scope, now));
-        self.stage(Proposal::december(&state, now), &state, now);
+        let proposal = match text.trim() {
+            _ if is_fixture_request(text) => Proposal::december(&state, now),
+            "Focus fixture" => Proposal::new(
+                &state,
+                now,
+                Purpose::InspectFixture,
+                Operation::FocusWindow,
+                Expected::Focused,
+                Retry::Never,
+            ),
+            "Read fixture" => Proposal::new(
+                &state,
+                now,
+                Purpose::InspectFixture,
+                Operation::ReadState,
+                Expected::StateRead,
+                Retry::Never,
+            ),
+            "Insert fixture note" => Proposal::new(
+                &state,
+                now,
+                Purpose::EditFixtureNote,
+                Operation::InsertText(FixtureNote::ReviewDecember),
+                Expected::Note(FixtureNote::ReviewDecember),
+                Retry::Never,
+            ),
+            "Scroll reports up" => Proposal::new(
+                &state,
+                now,
+                Purpose::BrowseReports,
+                Operation::Scroll(ReportPage::First),
+                Expected::Page(ReportPage::First),
+                Retry::Never,
+            ),
+            "Scroll reports down" => Proposal::new(
+                &state,
+                now,
+                Purpose::BrowseReports,
+                Operation::Scroll(ReportPage::Last),
+                Expected::Page(ReportPage::Last),
+                Retry::Never,
+            ),
+            "Select draft 12" => Proposal::new(
+                &state,
+                now,
+                Purpose::BrowseReports,
+                Operation::SelectRow(DocumentId(12)),
+                Expected::Selected(DocumentId(12)),
+                Retry::Never,
+            ),
+            _ => {
+                self.fail(Denial::Unsupported);
+                return;
+            }
+        };
+        self.stage(proposal, &state, now);
     }
 
     fn stage(&mut self, proposal: Proposal, observed: &Snapshot, now: Instant) {
@@ -270,7 +383,13 @@ impl State {
                     Operation::SetFilter(Filter::All) => {
                         "Approve: restore the previous filter (all months)".into()
                     }
-                    Operation::OpenDraft(id) => format!("Approve: open December draft #{}", id.0),
+                    Operation::ActivateElement(id) => {
+                        format!("Approve: open December draft #{}", id.0)
+                    }
+                    Operation::InsertText(_) => format!("Approve: insert fixture note ‘{NOTE}’"),
+                    Operation::Scroll(page) => format!("Approve: scroll to {page:?} report page"),
+                    Operation::SelectRow(id) => format!("Approve: select report row #{}", id.0),
+                    Operation::FocusWindow | Operation::ReadState => "Inspect fixture state".into(),
                 });
             }
             Ok(Staged::AlreadyObserved(Expected::Filter(Filter::December))) => self.next(),
@@ -278,7 +397,9 @@ impl State {
                 "Already open: verified draft #{} (no dispatch)",
                 id.0
             )),
-            Ok(Staged::AlreadyObserved(_)) => self.message("Previous filter already observed"),
+            Ok(Staged::AlreadyObserved(expected)) => {
+                self.message(&format!("Verified: {expected:?} (no dispatch)"))
+            }
             Err(reason) => self.fail(reason),
         }
     }
@@ -538,6 +659,7 @@ impl Controller {
                     Expected::Filter(Filter::All) => {
                         state.message("Verified previous filter restored; document left open")
                     }
+                    expected => state.message(&format!("Verified: {expected:?}")),
                 }
             }
             Progress::RetryAvailable(receipt) => {
@@ -628,9 +750,9 @@ impl Controller {
                 }
                 Step::Open | Step::Check if state.timer.is_some() => Ok(()),
                 Step::Open
-                    if state
-                        .shown
-                        .is_some_and(|p| p.operation == Operation::OpenDraft(DocumentId(12))) =>
+                    if state.shown.is_some_and(|p| {
+                        p.operation == Operation::ActivateElement(DocumentId(12))
+                    }) =>
                 {
                     issue_approval = true;
                     script.step = Step::Check;
@@ -742,8 +864,16 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
             mtm,
         );
         let filter = label(&root, "", 235., mtm);
-        let rows = ROWS.map(|(_, name, _, _)| label(&root, name, 0., mtm));
-        let document = label(&root, "", 112., mtm);
+        let list_frame = rect(18., 124., 540., 84.);
+        let list = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), list_frame);
+        let content =
+            NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 540., 84. + PAGE_OFFSET));
+        let rows = ROWS.map(|(_, name, _, _)| label(&content, name, 0., mtm));
+        list.setDocumentView(Some(&content));
+        root.addSubview(&list);
+        let document = label(&root, "", 101., mtm);
+        let note = label(&root, "", 212., mtm);
+        let selection = label(&root, "", 41., mtm);
         let approve = button(&root, "Approve step", 10., 63., mtm);
         let stop = button(&root, "Stop (Esc)", 144., 63., mtm);
         let undo = button(&root, "Undo filter", 278., 63., mtm);
@@ -770,6 +900,9 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
             rows,
             document,
             filter,
+            note,
+            selection,
+            list,
             scope,
             revision: 0,
             user_epoch: 0,

@@ -1,8 +1,8 @@
 //! Serialized admission, receipt tracking and independent verification.
 
 use piplo_actions::{
-    DocumentId, Expected, Filter, FixtureCapability, MAX_AGE, Operation, PROPOSAL_TTL, Proposal,
-    Purpose, Receipt, Retry, Snapshot, Submission,
+    BlockedCategory, DocumentId, Expected, Filter, FixtureCapability, MAX_AGE, Operation,
+    PROPOSAL_TTL, Proposal, Purpose, Receipt, ReportControls, Request, Retry, Snapshot, Submission,
 };
 use piplo_perception::Scope;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ pub enum Denial {
     Expired,
     Approval,
     Unsupported,
+    Blocked(BlockedCategory),
     Limit,
     Rejected,
 }
@@ -59,6 +60,7 @@ struct Before {
     user_epoch: u64,
     filter: Filter,
     opened: Option<DocumentId>,
+    controls: ReportControls,
 }
 
 impl From<&Snapshot> for Before {
@@ -68,6 +70,7 @@ impl From<&Snapshot> for Before {
             user_epoch: state.user_epoch,
             filter: state.filter,
             opened: state.opened,
+            controls: state.controls,
         }
     }
 }
@@ -139,8 +142,22 @@ impl Session {
         state: &Snapshot,
         now: Instant,
     ) -> Result<Staged, Denial> {
+        self.stage_request(Request::Allowlisted(proposal), state, now)
+    }
+
+    pub fn stage_request(
+        &mut self,
+        request: Request,
+        state: &Snapshot,
+        now: Instant,
+    ) -> Result<Staged, Denial> {
         self.pending = None;
         self.available(now)?;
+        let proposal = match request {
+            Request::Allowlisted(proposal) => proposal,
+            Request::Blocked(category) => return Err(Denial::Blocked(category)),
+            Request::Unknown => return Err(Denial::Unsupported),
+        };
         self.validate(proposal, state, now)?;
         if proposal.expected.observed(state) {
             self.mark_observed(proposal.purpose);
@@ -242,10 +259,42 @@ impl Session {
         }
         let postcondition = proposal.expected.observed(&state)
             && match proposal.expected {
-                Expected::Filter(_) => state.opened == before.opened,
-                Expected::Document(id) => {
-                    state.filter == Filter::December && state.latest_draft() == Ok(id)
+                Expected::Filter(_) => {
+                    state.opened == before.opened && state.controls == before.controls
                 }
+                Expected::Document(id) => {
+                    state.filter == Filter::December
+                        && state.latest_draft() == Ok(id)
+                        && state.controls == before.controls
+                }
+                Expected::Note(note) => {
+                    state.filter == before.filter
+                        && state.opened == before.opened
+                        && state.controls
+                            == (ReportControls {
+                                note: Some(note),
+                                ..before.controls
+                            })
+                }
+                Expected::Page(page) => {
+                    state.filter == before.filter
+                        && state.opened == before.opened
+                        && state.controls
+                            == (ReportControls {
+                                page: Some(page),
+                                ..before.controls
+                            })
+                }
+                Expected::Selected(id) => {
+                    state.filter == before.filter
+                        && state.opened == before.opened
+                        && state.controls
+                            == (ReportControls {
+                                selected: Some(id),
+                                ..before.controls
+                            })
+                }
+                Expected::Focused | Expected::StateRead => false,
             };
         if state.revision > before.revision && postcondition {
             if !self.canceled {
@@ -265,6 +314,8 @@ impl Session {
                         }
                     }
                     Purpose::RestoreFilter => self.undo = None,
+                    Purpose::InspectFixture | Purpose::EditFixtureNote | Purpose::BrowseReports => {
+                    }
                 }
             }
             return Progress::Verified {
@@ -358,7 +409,7 @@ impl Session {
             }
             (
                 Purpose::OpenLatestDraft,
-                Operation::OpenDraft(doc),
+                Operation::ActivateElement(doc),
                 Expected::Document(wanted),
                 Retry::Never,
             ) if doc == wanted
@@ -384,6 +435,39 @@ impl Session {
                     return Err(Denial::Disabled);
                 }
             }
+            (Purpose::InspectFixture, Operation::FocusWindow, Expected::Focused, Retry::Never)
+            | (Purpose::InspectFixture, Operation::ReadState, Expected::StateRead, Retry::Never) => {
+            }
+            (
+                Purpose::EditFixtureNote,
+                Operation::InsertText(note),
+                Expected::Note(wanted),
+                Retry::Never,
+            ) if note == wanted => {}
+            (
+                Purpose::BrowseReports,
+                Operation::Scroll(page),
+                Expected::Page(wanted),
+                Retry::Never,
+            ) if page == wanted => {}
+            (
+                Purpose::BrowseReports,
+                Operation::SelectRow(id),
+                Expected::Selected(wanted),
+                Retry::Never,
+            ) if id == wanted => {
+                if state.rows.len() > piplo_actions::MAX_ROWS {
+                    return Err(Denial::Changed);
+                }
+                let mut matches = state.rows.iter().filter(|row| row.document == id);
+                let row = matches.next().ok_or(Denial::Changed)?;
+                if matches.next().is_some() {
+                    return Err(Denial::Changed);
+                }
+                if !row.enabled {
+                    return Err(Denial::Disabled);
+                }
+            }
             _ => return Err(Denial::Unsupported),
         }
         Ok(())
@@ -394,6 +478,7 @@ impl Session {
             Purpose::FilterReports => self.filter_verified = true,
             Purpose::OpenLatestDraft => self.open_verified = true,
             Purpose::RestoreFilter => self.undo = None,
+            Purpose::InspectFixture | Purpose::EditFixtureNote | Purpose::BrowseReports => {}
         }
     }
 }
@@ -403,4 +488,5 @@ fn unchanged(before: Before, state: &Snapshot) -> bool {
         && before.user_epoch == state.user_epoch
         && before.filter == state.filter
         && before.opened == state.opened
+        && before.controls == state.controls
 }

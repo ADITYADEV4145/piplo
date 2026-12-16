@@ -20,6 +20,7 @@ fn snapshot() -> Snapshot {
         user_epoch: 0,
         filter: Filter::December,
         opened: None,
+        controls: ReportControls::default(),
         rows: vec![
             Row {
                 document: DocumentId(12),

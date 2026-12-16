@@ -24,9 +24,9 @@ objc2-core-video = { version = "=0.3.2", default-features = false, features = ["
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "SCScreenshotManager", "SCShareableContent", "SCStream", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication",
-    "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
+    "NSButton", "NSCell", "NSClipView", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
     "NSGraphics", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSPanel", "NSParagraphStyle", "NSResponder",
-    "NSRunningApplication", "NSScreen", "NSSecureTextField", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
+    "NSRunningApplication", "NSScreen", "NSScrollView", "NSSecureTextField", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
     "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "libc",
     "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }

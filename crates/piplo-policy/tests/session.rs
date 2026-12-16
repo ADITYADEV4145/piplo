@@ -33,6 +33,7 @@ impl Fixture {
                 filter_enabled: true,
                 filter: Filter::All,
                 opened: None,
+                controls: ReportControls::default(),
                 rows: vec![
                     Row {
                         document: LATEST,
@@ -65,8 +66,17 @@ impl Fixture {
             Operation::SetFilter(filter) if self.state.filter != filter => {
                 self.state.filter = filter
             }
-            Operation::OpenDraft(document) if self.state.opened != Some(document) => {
+            Operation::ActivateElement(document) if self.state.opened != Some(document) => {
                 self.state.opened = Some(document)
+            }
+            Operation::InsertText(note) if self.state.controls.note != Some(note) => {
+                self.state.controls.note = Some(note)
+            }
+            Operation::Scroll(page) if self.state.controls.page != Some(page) => {
+                self.state.controls.page = Some(page)
+            }
+            Operation::SelectRow(id) if self.state.controls.selected != Some(id) => {
+                self.state.controls.selected = Some(id)
             }
             _ => return,
         }
@@ -95,6 +105,118 @@ fn stage(session: &mut Session, proposal: Proposal, fixture: &Fixture, now: Inst
         Ok(Staged::Approve)
     );
     session.approve(proposal, now).unwrap()
+}
+
+#[test]
+fn blocks_risky_and_unknown_requests_and_revokes_the_previous_approval() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now);
+    for request in [
+        Request::Blocked(BlockedCategory::Send),
+        Request::Blocked(BlockedCategory::Payment),
+        Request::Blocked(BlockedCategory::Destructive),
+        Request::Blocked(BlockedCategory::Permissions),
+        Request::Blocked(BlockedCategory::Credentials),
+        Request::Unknown,
+    ] {
+        let mut session = Session::new(SCOPE, now);
+        let token = stage(
+            &mut session,
+            Proposal::december(&fixture.state, now),
+            &fixture,
+            now,
+        );
+        let denial = match request {
+            Request::Blocked(category) => Denial::Blocked(category),
+            _ => Denial::Unsupported,
+        };
+        assert_eq!(
+            session.stage_request(request, &fixture.state, now),
+            Err(denial)
+        );
+        assert_eq!(
+            session.dispatch(token, &mut fixture, now),
+            Err(Denial::Approval)
+        );
+    }
+    assert!(fixture.submissions.is_empty());
+    assert_eq!(fixture.mutations, 0);
+}
+
+#[test]
+fn each_additional_fixture_operation_has_a_typed_target_and_checked_postcondition() {
+    let now = Instant::now();
+    let note = FixtureNote::ReviewDecember;
+    for (op, target, purpose, expected) in [
+        (
+            Operation::FocusWindow,
+            Target::Window,
+            Purpose::InspectFixture,
+            Expected::Focused,
+        ),
+        (
+            Operation::ReadState,
+            Target::Window,
+            Purpose::InspectFixture,
+            Expected::StateRead,
+        ),
+        (
+            Operation::InsertText(note),
+            Target::Note,
+            Purpose::EditFixtureNote,
+            Expected::Note(note),
+        ),
+        (
+            Operation::Scroll(ReportPage::Last),
+            Target::ReportList,
+            Purpose::BrowseReports,
+            Expected::Page(ReportPage::Last),
+        ),
+        (
+            Operation::SelectRow(LATEST),
+            Target::Row(LATEST),
+            Purpose::BrowseReports,
+            Expected::Selected(LATEST),
+        ),
+    ] {
+        let mut fixture = Fixture::new(now);
+        let mut session = Session::new(SCOPE, now);
+        let proposal = Proposal::new(&fixture.state, now, purpose, op, expected, Retry::Never);
+        assert_eq!(proposal.operation.target(), target);
+        let wrong = Proposal {
+            expected: Expected::Document(LATEST),
+            ..proposal
+        };
+        assert_eq!(
+            session.stage(wrong, &fixture.state, now),
+            Err(Denial::Unsupported)
+        );
+        if matches!(op, Operation::FocusWindow | Operation::ReadState) {
+            assert_eq!(
+                session.stage(proposal, &fixture.state, now),
+                Ok(Staged::AlreadyObserved(expected))
+            );
+            assert_eq!(fixture.mutations, 0);
+        } else {
+            let token = stage(&mut session, proposal, &fixture, now);
+            let receipt = session.dispatch(token, &mut fixture, now).unwrap();
+            assert_eq!(
+                session.poll(&fixture, now),
+                Progress::Verified {
+                    receipt,
+                    observed: expected,
+                    stopped: false
+                }
+            );
+            assert_eq!(
+                session.dispatch(token, &mut fixture, now),
+                Err(Denial::Approval)
+            );
+            assert_eq!(session.poll(&fixture, now), Progress::Idle);
+            assert_eq!(fixture.submissions, [(op, receipt)]);
+            assert_eq!(fixture.mutations, 1);
+        }
+    }
 }
 
 #[test]
@@ -349,7 +471,7 @@ fn open_never_retries_and_wrong_document_is_not_success() {
         now,
     );
     let receipt = session.dispatch(token, &mut fixture, now).unwrap();
-    fixture.apply(Operation::OpenDraft(DocumentId(10)));
+    fixture.apply(Operation::ActivateElement(DocumentId(10)));
     let later = now + VERIFY_TIMEOUT;
     fixture.state.sampled = later;
     assert_eq!(session.poll(&fixture, later), Progress::Uncertain(receipt));
