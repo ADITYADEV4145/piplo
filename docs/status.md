@@ -1,5 +1,9 @@
 # Phase status
 
+## Hands-free Call mode
+
+`piplo-desktop --call` opens a hands-free synthetic report fixture with an opt-in continuous microphone, macOS spoken status, configurable idle timeout, and one-turn approvals. Offline is the default; the optional local model uses the qualified P05 configuration, and Hybrid/Cloud still preview outgoing fields and require separate consent to send and to act. New speech invalidates in-flight work; during spoken playback normal decoding is gated while lexical Stop stays active. Follow the [Mac checklist](call-mac-verification.md) for physical verification.
+
 ## P08 — Performance, reliability and release
 
 1. **Suite:** 42 portable oracle-checked scenarios, each run 30 times under saved seeds. All 1,260 trials matched expectations, including 450 expected denials or abstentions. Offline model inference and actual speech are not represented by the deterministic/text fixtures.
