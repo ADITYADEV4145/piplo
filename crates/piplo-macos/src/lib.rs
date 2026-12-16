@@ -25,6 +25,11 @@ pub fn run_skydive() -> u8 {
 }
 
 #[cfg(target_os = "macos")]
+pub fn skydive_selftest() -> Result<(), &'static str> {
+    native::skydive_selftest()
+}
+
+#[cfg(target_os = "macos")]
 pub fn run_fixture() -> u8 {
     native::run_fixture()
 }

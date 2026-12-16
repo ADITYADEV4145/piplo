@@ -5,6 +5,7 @@ use objc2_avf_audio::{
     AVAudioBuffer, AVAudioCommonFormat, AVAudioEngine, AVAudioFormat, AVAudioInputNode,
     AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime, AVSpeechSynthesizer, AVSpeechUtterance,
 };
+use objc2_foundation::{NSDate, NSRunLoop};
 use piplo_audio::{Drain, RING_FRAMES, channel};
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ struct ReplyAudio {
     rate: u32,
     phase: u32,
     failed: bool,
+    finished: bool,
 }
 
 pub(super) struct VoiceIo {
@@ -157,18 +159,7 @@ impl VoiceIo {
     }
 
     pub(super) fn speak(&mut self, speech: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
-        let reply = Arc::new(Mutex::new(ReplyAudio::default()));
-        self.reply = Some(Arc::clone(&reply));
-        let callback = RcBlock::new(move |buffer: NonNull<AVAudioBuffer>| {
-            // SAFETY: The callback copies samples while AVFoundation owns the buffer.
-            if let Ok(mut reply) = reply.lock()
-                && !reply.failed
-            {
-                reply.failed = !unsafe { reply.copy(buffer.as_ref()) };
-            }
-        });
-        // SAFETY: AVFoundation copies the block; it only retains thread-safe sample storage.
-        unsafe { speech.writeUtterance_toBufferCallback(utterance, RcBlock::as_ptr(&callback)) };
+        self.reply = Some(speech_buffer(speech, utterance));
     }
 
     pub(super) fn pump(&mut self) -> Result<(), &'static str> {
@@ -224,6 +215,52 @@ impl VoiceIo {
     }
 }
 
+fn speech_buffer(
+    speech: &AVSpeechSynthesizer,
+    utterance: &AVSpeechUtterance,
+) -> Arc<Mutex<ReplyAudio>> {
+    let reply = Arc::new(Mutex::new(ReplyAudio::default()));
+    let output = Arc::clone(&reply);
+    let callback = RcBlock::new(move |buffer: NonNull<AVAudioBuffer>| {
+        // SAFETY: The callback copies samples while AVFoundation owns the buffer.
+        if let Ok(mut output) = output.lock()
+            && !output.failed
+        {
+            output.failed = !unsafe { output.copy(buffer.as_ref()) };
+        }
+    });
+    // SAFETY: AVFoundation copies the block; it only retains thread-safe sample storage.
+    unsafe { speech.writeUtterance_toBufferCallback(utterance, RcBlock::as_ptr(&callback)) };
+    reply
+}
+
+pub(super) fn synthesize_pcm(utterance: &AVSpeechUtterance) -> Result<Vec<i16>, &'static str> {
+    // SAFETY: This synthesizer is used on the calling thread and does not open an audio graph.
+    let speech = unsafe { AVSpeechSynthesizer::new() };
+    let reply = speech_buffer(&speech, utterance);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        {
+            let state = reply.lock().map_err(|_| "Speech buffer unavailable.")?;
+            if state.failed {
+                return Err("Could not convert synthesized speech to PCM.");
+            }
+            if state.finished {
+                if state.ready.is_empty() {
+                    return Err("The macOS speech synthesizer produced no audio.");
+                }
+                return Ok(state
+                    .ready
+                    .iter()
+                    .map(|sample| (sample * 32768.).round() as i16)
+                    .collect());
+            }
+        }
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+    }
+    Err("Timed out waiting for the macOS speech synthesizer.")
+}
+
 impl Drop for VoiceIo {
     fn drop(&mut self) {
         self.silence();
@@ -244,6 +281,7 @@ impl ReplyAudio {
         unsafe {
             let frames = buffer.frameLength() as usize;
             if frames == 0 {
+                self.finished = true;
                 return true;
             }
             let rate = buffer.format().sampleRate() as u32;

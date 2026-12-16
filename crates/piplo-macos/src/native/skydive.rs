@@ -42,6 +42,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "skydive_selftest.rs"]
+mod selftest;
+pub(super) use selftest::run as run_selftest;
+
 const FRAME: usize = realtime::AUDIO_FRAME;
 const REPLY_HOLD: u64 = 10_000_000;
 const MIC_HOLD: u64 = 30_000_000;

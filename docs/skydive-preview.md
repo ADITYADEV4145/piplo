@@ -30,6 +30,14 @@ mv "$HOME/Library/Application Support/Piplo/realtime-spend.sqlite3" \
 
 This does not refund provider charges. To diagnose latency, look for `Skydive: speech end -> first audio … ms` and `Skydive: tool dispatch -> done … ms` on stderr. The first measures receipt of the server's speech-stop event to its first audio delta, before Piplo's playback buffer; the second includes local readback where required.
 
+To exercise the real WebSocket without a microphone, speakers, or screen sharing, stop any running Skydive call and run:
+
+```sh
+./target/release/piplo-desktop --skydive-selftest
+```
+
+The diagnostic uses the OpenAI Keychain credential and sends fixed, synthesized prompts over one socket. It checks three normal replies, interrupts a fourth after its first audio delta, then checks the replacement reply. It prints event timings, performs no desktop actions, and uses the local spend cap. It cannot test your input device, app targeting, or audio playback. If a live call reconnects, include the surrounding WebSocket close code, server error, and microphone restart lines when reporting the issue; redact private content before sharing logs.
+
 The panel shows the `gpt-4o-transcribe` transcript, with no fixed input language. The panel and stderr report permission and transport failures. Logs prefixed with `Skydive:` do not include the credential, transcript, or audio. Use the offline `--call` mode for scoped desktop commands and `--mic-check 12` to diagnose the local recognizer. When comparing recognition, use direct speech or a second device, not the Mac's own speakers: voice processing is designed to remove acoustic echo.
 
 ## Public reference and the implementation gap

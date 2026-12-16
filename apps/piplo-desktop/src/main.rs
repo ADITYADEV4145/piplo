@@ -22,6 +22,19 @@ fn main() -> std::process::ExitCode {
             eprintln!("Usage: piplo-desktop --skydive");
             std::process::ExitCode::FAILURE
         }
+        Some("--skydive-selftest") => {
+            match if args.next().is_none() {
+                piplo_macos::skydive_selftest()
+            } else {
+                Err("Usage: piplo-desktop --skydive-selftest")
+            } {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Skydive self-test: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         Some("--mic-check") => {
             let seconds = args
                 .next()
