@@ -1,6 +1,6 @@
 # Skydive-style voice preview on macOS
 
-This is a voice-only, opt-in OpenAI Realtime desktop mode. Opening the panel does not turn on the microphone or contact OpenAI. **Start mic** streams microphone audio and, if macOS allows Screen Recording, shares the display under your pointer. The panel shows when sharing is on. Use **Stop screen sharing** to keep using voice without sending more frames. Don't dictate secrets or show private content; removing a frame from conversation context does not retract a transmission.
+This is a voice-only, opt-in OpenAI Realtime desktop mode. Opening Skydive starts a call and connects to OpenAI while the microphone initializes. It also shares the display under your pointer if Screen Recording permission was already granted. The panel shows when sharing is on. Use **Stop screen sharing** to stay on the call without sending more frames. Don't dictate secrets or show private content; removing a frame from conversation context does not retract a transmission.
 
 ```sh
 git pull --ff-only
@@ -8,14 +8,27 @@ cargo build --release --locked -p piplo-desktop
 ./target/release/piplo-desktop --skydive
 ```
 
-Alternatively, open **Skydive voice preview…** in Piplo's menu bar, or press **Control–Shift–V** if macOS let Piplo register the shortcut. The preview uses an existing OpenAI API credential at Keychain service `org.piplo.inference`, account `openai`. It does not create or change the Keychain entry, and it does not require Moonshine. If the microphone prompt appears, grant access and press **Start mic** again. If access was denied, check **System Settings → Privacy & Security → Microphone** for Piplo or the launching terminal.
+Alternatively, choose **Skydive voice preview…** from Piplo's menu bar, or press **Control–Shift–V** if macOS let Piplo register the shortcut. Use **Start call** to call again after stopping. The preview uses an existing OpenAI API credential at Keychain service `org.piplo.inference`, account `openai`. It does not create or change the Keychain entry, and it does not require Moonshine. If the microphone prompt appears, grant access to continue. If access was denied, check **System Settings → Privacy & Security → Microphone** for Piplo or the launching terminal.
 
 1. Say “Reply with just the word hello.” Look for the input waveform and the two transcripts, and listen for the reply.
 2. In voice-processing mode, speak over a reply. Playback should cut when the server reports speech onset. If voice processing fails, the panel says barge-in is unavailable and gates outgoing microphone audio during replies to avoid a feedback loop.
 3. Press **Stop**, use **Escape** in the panel, or press the global **Control–Shift–Period** if registered. These stop capture and queued playback and close the WebSocket without waiting for OpenAI. Saying “stop” also ends capture once the server recognizes it; it is not an offline emergency control and cannot be relied on during gated playback.
 4. Say “Open Safari.” It should open without an approval prompt, and the panel verifies whether Safari became frontmost. If the action needs Accessibility, allow Piplo or Terminal in **System Settings → Privacy & Security → Accessibility**, then retry. Focus a disposable editable document and try “Type hello.” Posted keyboard or pointer events are reported as unverified; posting an event alone does not prove that the app applied it.
-5. If Screen Recording was requested, grant it and press **Share display**. Move the mouse to the display you want Piplo to use. Try “Point to Safari’s address bar,” then “Click the address bar.” The first shows an annotation; the second should show a moving Piplo marker with a click ring. Coordinate actions refuse stale frames. Skydive samples at about one frame per second, sends only changes, and requests a new sample after dispatch.
-6. The session ends after five minutes without speech, or earlier if provider connection or local spend limits are reached. Piplo reserves against its existing $0.10 daily cap, conservatively meters transcription, and reconciles replies with reported token usage. This is not a provider-side spending limit.
+5. If Screen Recording isn't granted, voice still works. **Share display** can be used to request the permission or re-enable sharing without restarting the call. Move the mouse to the display you want Piplo to use. Try “Point to Safari’s address bar,” then “Click the address bar.” The first shows an annotation; the second should show a moving Piplo marker with a click ring. Coordinate actions refuse stale frames. Skydive samples at about one frame per second, sends only changes, and requests a new sample after dispatch.
+6. Talk for several turns. If the network drops, the panel should reconnect and accept a fresh utterance; the new session does not carry over your conversation or replay unfinished actions. The call ends after five minutes without detected speech.
+
+## Spending and timing
+
+Skydive defaults to a local daily limit of **$5 USD**. Set `PIPLO_REALTIME_DAILY_CAP_CENTS` before launch to override it (for example, `PIPLO_REALTIME_DAILY_CAP_CENTS=250` for $2.50). Realtime reserves a small amount for each response, settles completed responses against reported usage when available, and releases cancelled responses. Transcription is estimated separately. This is not a provider-side cap; an individual response may cost more than Piplo reserved. At the limit, Piplo stops sending audio and screenshots, announces the pause once, and leaves the call open until Stop or idle timeout. Switch to `--call` for offline voice.
+
+Skydive uses `~/Library/Application Support/Piplo/realtime-spend.sqlite3`, separate from the old `spend.sqlite3`. Old charges and blocked state do not carry over. At startup, pending reservations from an interrupted Skydive process are converted to estimates, not deleted, because OpenAI may have billed for them. To reset just Skydive's local accounting, quit every running Piplo instance and run:
+
+```sh
+mv "$HOME/Library/Application Support/Piplo/realtime-spend.sqlite3" \
+   "$HOME/Library/Application Support/Piplo/realtime-spend.sqlite3.backup-$(date +%s)"
+```
+
+This does not refund provider charges. To diagnose latency, look for `Skydive: speech end -> first audio … ms` and `Skydive: tool dispatch -> done … ms` on stderr. The first measures receipt of the server's speech-stop event to its first audio delta, before Piplo's playback buffer; the second includes local readback where required.
 
 The panel shows the `gpt-4o-transcribe` transcript, with no fixed input language. The panel and stderr report permission and transport failures. Logs prefixed with `Skydive:` do not include the credential, transcript, or audio. Use the offline `--call` mode for scoped desktop commands and `--mic-check 12` to diagnose the local recognizer. When comparing recognition, use direct speech or a second device, not the Mac's own speakers: voice processing is designed to remove acoustic echo.
 
