@@ -9,6 +9,7 @@ mod guide;
 mod menu;
 mod panel;
 mod shortcuts;
+mod voice_fixture;
 
 use crate::demo::{DelayedWorker, Demo};
 use crate::metrics::Metrics;
@@ -35,6 +36,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
+pub(super) use voice_fixture::run_voice_fixture;
 pub(super) use {action_fixture::run_action_fixture, fixture::run_fixture};
 
 const ASK_KEY: &str = "PiploAskShortcutPreset";

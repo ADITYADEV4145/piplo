@@ -12,11 +12,14 @@ piplo-runtime = { path = "../piplo-runtime" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 piplo-actions = { path = "../piplo-actions" }
+piplo-audio = { path = "../piplo-audio" }
 piplo-perception = { path = "../piplo-perception" }
 piplo-policy = { path = "../piplo-policy" }
+piplo-speech = { path = "../piplo-speech" }
 block2 = "=0.6.2"
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
 objc2 = "=0.6.5"
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-application-services = { version = "=0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc", "objc2-core-graphics"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGGeometry", "CGWindow"] }

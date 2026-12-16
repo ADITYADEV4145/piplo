@@ -3,6 +3,7 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args();
     match args.nth(1).as_deref() {
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
+        Some("--voice-fixture") => piplo_macos::run_voice_fixture().into(),
         Some("--action-fixture") => {
             let mode = match (args.next().as_deref(), args.next()) {
                 (None, None) => piplo_macos::FixtureMode::Semantic,

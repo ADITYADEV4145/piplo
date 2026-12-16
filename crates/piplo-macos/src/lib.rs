@@ -32,3 +32,8 @@ pub enum FixtureMode {
 pub fn run_action_fixture(mode: FixtureMode) -> u8 {
     native::run_action_fixture(mode)
 }
+
+#[cfg(target_os = "macos")]
+pub fn run_voice_fixture() -> u8 {
+    native::run_voice_fixture()
+}
