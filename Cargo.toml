@@ -9,6 +9,7 @@ members = [
     "crates/piplo-macos",
     "crates/piplo-models",
     "crates/piplo-perception",
+    "crates/piplo-planner",
     "crates/piplo-policy",
     "crates/piplo-runtime",
     "crates/piplo-speech",

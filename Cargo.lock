@@ -4737,6 +4737,14 @@ name = "piplo-perception"
 version = "0.1.0"
 
 [[package]]
+name = "piplo-planner"
+version = "0.1.0"
+dependencies = [
+ "piplo-models",
+ "piplo-perception",
+]
+
+[[package]]
 name = "piplo-policy"
 version = "0.1.0"
 dependencies = [

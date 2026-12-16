@@ -1,0 +1,13 @@
+[package]
+name = "piplo-planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+piplo-models = { path = "../piplo-models" }
+piplo-perception = { path = "../piplo-perception" }
+
+[lints]
+workspace = true
