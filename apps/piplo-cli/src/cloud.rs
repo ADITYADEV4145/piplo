@@ -17,6 +17,8 @@ use std::{
 const POLL: Duration = Duration::from_millis(40);
 
 pub fn run(output: &mut impl Write) -> io::Result<()> {
+    let ledger =
+        Ledger::open_user().map_err(|_| io::Error::other("cloud spend ledger unavailable"))?;
     let (send, input) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -39,7 +41,7 @@ pub fn run(output: &mut impl Write) -> io::Result<()> {
             }
         }
     });
-    interactive(input, output)
+    interactive(input, output, ledger)
 }
 
 type Answer = (String, Unit, u64, Result<Decision, RequestError>);
@@ -47,9 +49,9 @@ type Answer = (String, Unit, u64, Result<Decision, RequestError>);
 fn interactive(
     input: mpsc::Receiver<io::Result<String>>,
     output: &mut impl Write,
+    ledger: Ledger,
 ) -> io::Result<()> {
     let cloud = Session::default();
-    let ledger = Ledger::default();
     let client = Arc::new(Client::new(Keychain, ledger.clone()));
     let mut fixture = Fixture::default();
     let mut planner = Planner::default();
@@ -136,7 +138,9 @@ fn interactive(
                     {
                         writeln!(output, "Verified {:?}.", step.expected)?;
                         if let Some((unit, day)) = charge {
-                            ledger.verified(day, unit);
+                            ledger
+                                .verified(day, unit)
+                                .map_err(|_| io::Error::other("cloud spend ledger unavailable"))?;
                         }
                         spend(output, &ledger, today())?;
                     } else {
@@ -281,7 +285,9 @@ fn interactive(
 
 fn spend(output: &mut impl Write, ledger: &Ledger, day: u64) -> io::Result<()> {
     for unit in [Unit::MicroCredit, Unit::NanoUsd] {
-        let row = ledger.day(day, unit);
+        let row = ledger
+            .day(day, unit)
+            .map_err(|_| io::Error::other("cloud spend ledger unavailable"))?;
         writeln!(
             output,
             "{unit:?}: provider={} estimated={} reserved={} cost/verified={:?}",
@@ -369,7 +375,7 @@ mod tests {
             sender.send(Ok(command.into())).unwrap();
         }
         let mut output = Vec::new();
-        interactive(input, &mut output).unwrap();
+        interactive(input, &mut output, Ledger::default()).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Offline · destination: none"));
         assert!(output.contains("Verified Highlighted(CandidateId(1))"));

@@ -366,7 +366,10 @@ mod tests {
             )),
             Err(Error::Canceled.into())
         );
-        assert_eq!(ledger.day(1, Unit::MicroCredit), Default::default());
+        assert_eq!(
+            ledger.day(1, Unit::MicroCredit).unwrap(),
+            Default::default()
+        );
     }
 
     #[test]
@@ -403,6 +406,9 @@ mod tests {
             assert_eq!(request.join().unwrap(), Err(Error::Canceled.into()));
         });
         assert_eq!(admitted.load(Ordering::Relaxed), 1);
-        assert_eq!(ledger.day(1, Unit::MicroCredit).provider, 1_000_000);
+        assert_eq!(
+            ledger.day(1, Unit::MicroCredit).unwrap().provider,
+            1_000_000
+        );
     }
 }

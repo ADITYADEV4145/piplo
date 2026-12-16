@@ -1,6 +1,7 @@
 pub mod ledger;
 mod protocol;
 mod session;
+mod sqlite;
 mod transport;
 
 pub use protocol::{Fields, Image, Provider};

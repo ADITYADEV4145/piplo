@@ -1,3 +1,4 @@
+use crate::sqlite::Daily;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -69,6 +70,7 @@ pub enum BudgetError {
     UnknownPrice,
     HardCap,
     AboveReservation,
+    Storage,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -107,11 +109,34 @@ struct State {
 }
 
 #[derive(Clone, Default)]
-pub struct Ledger(Arc<Mutex<State>>);
+pub struct Ledger {
+    state: Arc<Mutex<State>>,
+    daily: Option<Arc<Daily>>,
+}
 
 impl Ledger {
+    pub fn open_user() -> Result<Self, BudgetError> {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .ok_or(BudgetError::Storage)?;
+        let directory = std::path::PathBuf::from(home).join(if cfg!(target_os = "macos") {
+            "Library/Application Support/Piplo"
+        } else {
+            ".local/state/piplo"
+        });
+        std::fs::create_dir_all(&directory).map_err(|_| BudgetError::Storage)?;
+        Self::open(&directory.join("spend.sqlite3"))
+    }
+
+    pub fn open(path: &std::path::Path) -> Result<Self, BudgetError> {
+        Ok(Self {
+            daily: Some(Arc::new(Daily::open(path)?)),
+            ..Self::default()
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn reserve(
@@ -140,6 +165,11 @@ impl Ledger {
         {
             return Err(BudgetError::HardCap);
         }
+        let durable_id = self
+            .daily
+            .as_ref()
+            .map(|db| db.reserve(day, rate.unit, amount, caps.daily))
+            .transpose()?;
         state.days.entry(day_key).or_default().reserved += amount;
         state.tasks.entry(task_key).or_default().reserved += amount;
         Ok(Reservation {
@@ -150,21 +180,30 @@ impl Ledger {
             amount,
             sent: false,
             settled: false,
+            durable_id,
         })
     }
 
-    pub fn day(&self, day: u64, unit: Unit) -> Spend {
-        self.lock()
+    pub fn day(&self, day: u64, unit: Unit) -> Result<Spend, BudgetError> {
+        if let Some(db) = &self.daily {
+            return db.read(day, unit);
+        }
+        Ok(self
+            .lock()
             .days
             .get(&(day, unit))
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
-    pub fn verified(&self, day: u64, unit: Unit) {
+    pub fn verified(&self, day: u64, unit: Unit) -> Result<(), BudgetError> {
+        if let Some(db) = &self.daily {
+            return db.verified(day, unit);
+        }
         let mut state = self.lock();
         let spend = state.days.entry((day, unit)).or_default();
         spend.verified_completions = spend.verified_completions.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -176,6 +215,7 @@ pub struct Reservation {
     amount: u64,
     sent: bool,
     settled: bool,
+    durable_id: Option<i64>,
 }
 
 impl Reservation {
@@ -198,6 +238,10 @@ impl Reservation {
     fn settle(&mut self, provider: Option<u64>) -> Result<(), BudgetError> {
         let amount = provider.unwrap_or(if self.sent { self.amount } else { 0 });
         let mut state = self.ledger.lock();
+        self.settled = true;
+        if let (Some(db), Some(id)) = (&self.ledger.daily, self.durable_id) {
+            db.settle(id, amount, provider.is_some(), amount > self.amount)?;
+        }
         let update = |spend: &mut Spend| {
             spend.reserved -= self.amount;
             let charged = if provider.is_some() {
@@ -219,7 +263,6 @@ impl Reservation {
                 .get_mut(&(self.day, self.task, self.rate.unit))
                 .expect("reserved task"),
         );
-        self.settled = true;
         if amount > self.amount {
             state.exceeded = true;
             Err(BudgetError::AboveReservation)
@@ -240,6 +283,41 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_limits_survive_reopen_and_include_other_connections() {
+        let directory = std::env::temp_dir().join(format!(
+            "piplo-ledger-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("spend.sqlite3");
+        let caps = Caps {
+            per_task: 100,
+            daily: 100,
+        };
+        let reserve = |ledger: &Ledger, day| ledger.reserve(day, 1, Some(RATE), CEILING, caps);
+        let first = Ledger::open(&path).unwrap();
+        let second = Ledger::open(&path).unwrap();
+        let active = reserve(&first, 1).unwrap();
+        assert!(matches!(reserve(&second, 1), Err(BudgetError::HardCap)));
+        drop(active);
+        let mut sent = reserve(&second, 1).unwrap();
+        sent.mark_sent();
+        drop(sent);
+        drop(first);
+        drop(second);
+        let reopened = Ledger::open(&path).unwrap();
+        assert_eq!(reopened.day(1, RATE.unit).unwrap().estimated, 100);
+        assert!(matches!(reserve(&reopened, 1), Err(BudgetError::HardCap)));
+        assert!(reserve(&reopened, 2).is_ok());
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     use std::sync::{
         Barrier,
         atomic::{AtomicUsize, Ordering},
@@ -291,7 +369,7 @@ mod tests {
             }
         });
         assert_eq!(admitted.load(Ordering::Relaxed), 2);
-        assert_eq!(ledger.day(1, RATE.unit), Spend::default());
+        assert_eq!(ledger.day(1, RATE.unit).unwrap(), Spend::default());
     }
 
     #[test]
@@ -310,8 +388,8 @@ mod tests {
             ..CEILING
         })
         .unwrap();
-        ledger.verified(1, RATE.unit);
-        let actual = ledger.day(1, RATE.unit);
+        ledger.verified(1, RATE.unit).unwrap();
+        let actual = ledger.day(1, RATE.unit).unwrap();
         assert_eq!(
             (actual.provider, actual.estimated, actual.reserved),
             (28, 100, 0)

@@ -58,7 +58,9 @@ pub fn run(mut output: impl Write) -> io::Result<()> {
             } else {
                 Unit::NanoUsd
             };
-            let before = ledger.day(0, unit);
+            let before = ledger
+                .day(0, unit)
+                .map_err(|_| io::Error::other("ledger unavailable"))?;
             if result == ResultState::DeterministicLimit && profile != Profile::Offline {
                 session.set_context(profile, snapshot.binding.scope);
                 let preview = session
@@ -117,9 +119,13 @@ pub fn run(mut output: impl Write) -> io::Result<()> {
             };
             let readback_ns = readback.elapsed().as_nanos();
             if actual.is_some() && requests > 0 {
-                ledger.verified(0, unit);
+                ledger
+                    .verified(0, unit)
+                    .map_err(|_| io::Error::other("ledger unavailable"))?;
             }
-            let after = ledger.day(0, unit);
+            let after = ledger
+                .day(0, unit)
+                .map_err(|_| io::Error::other("ledger unavailable"))?;
             writeln!(
                 output,
                 "{}",
