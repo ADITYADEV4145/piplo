@@ -35,6 +35,10 @@ pub(super) struct VoiceIo {
 
 impl VoiceIo {
     pub(super) fn start() -> Result<(Self, Drain), String> {
+        Self::open(true)
+    }
+
+    pub(super) fn open(voice_processing: bool) -> Result<(Self, Drain), String> {
         let input_failed = Arc::new(AtomicBool::new(false));
         let (input, drain) = channel(RING_FRAMES);
         // SAFETY: The graph is owned by one AppKit controller and configured while stopped.
@@ -42,15 +46,17 @@ impl VoiceIo {
             let engine = AVAudioEngine::new();
             let mic = engine.inputNode();
             let output = engine.outputNode();
-            mic.setVoiceProcessingEnabled_error(true)
-                .map_err(|error| format!("enable input voice processing: {error}"))?;
-            if !output.isVoiceProcessingEnabled() {
-                output
-                    .setVoiceProcessingEnabled_error(true)
-                    .map_err(|error| format!("enable output voice processing: {error}"))?;
-            }
-            if !mic.isVoiceProcessingEnabled() || !output.isVoiceProcessingEnabled() {
-                return Err("Voice processing was not enabled on both I/O nodes.".into());
+            if voice_processing {
+                mic.setVoiceProcessingEnabled_error(true)
+                    .map_err(|error| format!("enable input voice processing: {error}"))?;
+                if !output.isVoiceProcessingEnabled() {
+                    output
+                        .setVoiceProcessingEnabled_error(true)
+                        .map_err(|error| format!("enable output voice processing: {error}"))?;
+                }
+                if !mic.isVoiceProcessingEnabled() || !output.isVoiceProcessingEnabled() {
+                    return Err("Voice processing was not enabled on both I/O nodes.".into());
+                }
             }
             let capture = mic.outputFormatForBus(0);
             let rate = capture.sampleRate() as u32;
@@ -59,7 +65,7 @@ impl VoiceIo {
                 || capture.commonFormat() != AVAudioCommonFormat::PCMFormatFloat32
                 || capture.isInterleaved()
             {
-                return Err("Unsupported voice-processed microphone format.".into());
+                return Err("Unsupported microphone format.".into());
             }
             let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
@@ -70,7 +76,9 @@ impl VoiceIo {
             let player = AVAudioPlayerNode::new();
             let mixer = engine.mainMixerNode();
             engine.attachNode(&player);
-            engine.connect_to_format(&mixer, &output, Some(&capture));
+            if voice_processing {
+                engine.connect_to_format(&mixer, &output, Some(&capture));
+            }
             engine.connect_to_format(&player, &mixer, Some(&format));
 
             let failed = Arc::clone(&input_failed);
@@ -130,7 +138,7 @@ impl VoiceIo {
             };
             io.engine
                 .startAndReturnError()
-                .map_err(|error| format!("start voice processing engine ({rate} Hz): {error}"))?;
+                .map_err(|error| format!("start audio engine ({rate} Hz): {error}"))?;
             Ok((io, drain))
         }
     }
@@ -166,6 +174,10 @@ impl VoiceIo {
             }
             std::mem::take(&mut reply.ready)
         };
+        self.play(&samples)
+    }
+
+    pub(super) fn play(&mut self, samples: &[f32]) -> Result<(), &'static str> {
         if samples.is_empty() {
             return Ok(());
         }

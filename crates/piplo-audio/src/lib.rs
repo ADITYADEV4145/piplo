@@ -103,14 +103,30 @@ impl Drain {
     }
 }
 
-#[derive(Default)]
 pub struct Resampler {
+    rate: u32,
     previous: Option<Frame>,
     origin: Option<Instant>,
     emitted: u64,
 }
 
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::at_rate(SPEECH_RATE)
+    }
+}
+
 impl Resampler {
+    pub fn at_rate(rate: u32) -> Self {
+        assert!((8_000..=48_000).contains(&rate));
+        Self {
+            rate,
+            previous: None,
+            origin: None,
+            emitted: 0,
+        }
+    }
+
     /// Returns false on an input discontinuity; callers must end the current utterance.
     pub fn push(&mut self, frame: Frame, mut output: impl FnMut(f32, Instant)) -> bool {
         let Some(previous) = self.previous else {
@@ -126,12 +142,12 @@ impl Resampler {
             || previous.sequence.wrapping_add(1) != frame.sequence
             || elapsed.is_none_or(|delta| delta > expected * 4 || delta.is_zero())
         {
-            *self = Self::default();
+            *self = Self::at_rate(self.rate);
             return false;
         }
         let origin = self.origin.unwrap_or(previous.at);
         for _ in 0..16 {
-            let next = origin + offset(self.emitted, SPEECH_RATE);
+            let next = origin + offset(self.emitted, self.rate);
             if next > frame.at {
                 break;
             }
@@ -145,6 +161,30 @@ impl Resampler {
         }
         self.previous = Some(frame);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_48khz_capture_to_moonshine_and_realtime_rates() {
+        let start = Instant::now();
+        for target in [16_000, 24_000] {
+            let (mut input, mut drain) = channel(48_001);
+            input.write(&vec![0.25; 48_001], 1, 48_000, start, |value| value);
+            let mut resampler = Resampler::at_rate(target);
+            let mut count = 0;
+            while let Some(frame) = drain.next_frame() {
+                assert!(resampler.push(frame, |value, at| {
+                    assert_eq!(value, 0.25);
+                    assert_eq!(at, start + offset(count, target));
+                    count += 1;
+                }));
+            }
+            assert_eq!(count, u64::from(target) + 1);
+        }
     }
 }
 
