@@ -1,5 +1,11 @@
+#[cfg(feature = "vision")]
+mod choices;
 pub mod lifecycle;
+#[cfg(feature = "vision")]
+pub mod metadata;
 pub mod store;
+#[cfg(feature = "vision")]
+pub mod vision;
 
 use std::{
     sync::{
