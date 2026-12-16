@@ -1,3 +1,4 @@
+use crate::skydive_policy::DisplayBounds;
 use block2::RcBlock;
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 use objc2::rc::{Retained, autoreleasepool};
@@ -7,7 +8,8 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
-    CGMainDisplayID, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGDisplayBounds, CGEvent, CGGetDisplaysWithPoint, CGMainDisplayID,
+    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
@@ -39,12 +41,13 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) struct Frame {
     pub fingerprint: u64,
     pub jpeg: Vec<u8>,
+    pub display: u32,
+    pub bounds: DisplayBounds,
 }
 
 type CaptureResult = Result<Frame, &'static str>;
 
 pub(super) struct Screen {
-    id: u32,
     request: Option<(Instant, Receiver<CaptureResult>)>,
     next: Instant,
     canceled: Arc<AtomicBool>,
@@ -59,7 +62,6 @@ impl Screen {
             );
         }
         Ok(Self {
-            id: CGMainDisplayID(),
             request: None,
             next: Instant::now(),
             canceled: Arc::new(AtomicBool::new(false)),
@@ -71,9 +73,9 @@ impl Screen {
     }
 
     pub fn poll(&mut self, now: Instant) -> Option<CaptureResult> {
-        if CGMainDisplayID() != self.id || !CGPreflightScreenCaptureAccess() {
+        if !CGPreflightScreenCaptureAccess() {
             return Some(Err(
-                "Display or permission changed. Share the main display again.",
+                "Screen Recording permission changed. Share the display again.",
             ));
         }
         if let Some((deadline, receiver)) = &self.request {
@@ -91,12 +93,41 @@ impl Screen {
             self.request = Some((now + TIMEOUT, receiver));
             self.next = now + DELAY;
             request(Arc::new(Work {
-                id: self.id,
+                id: cursor_display(),
                 canceled: self.canceled.clone(),
                 sender,
             }));
         }
         None
+    }
+}
+
+fn cursor_display() -> u32 {
+    let mut id = 0;
+    let mut count = 0;
+    // SAFETY: Both outputs point to writable storage; at most one display is requested.
+    let status = unsafe {
+        CGGetDisplaysWithPoint(
+            CGEvent::location(CGEvent::new(None).as_deref()),
+            1,
+            &mut id,
+            &mut count,
+        )
+    };
+    if status.0 == 0 && count == 1 {
+        id
+    } else {
+        CGMainDisplayID()
+    }
+}
+
+pub(super) fn display_bounds(id: u32) -> DisplayBounds {
+    let rect = CGDisplayBounds(id);
+    DisplayBounds {
+        x: rect.origin.x,
+        y: rect.origin.y,
+        width: rect.size.width,
+        height: rect.size.height,
     }
 }
 
@@ -156,7 +187,7 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
             .iter()
             .find(|display| display.displayID() == work.id)
         else {
-            return work.emit(Err("The consented main display is no longer available."));
+            return work.emit(Err("The selected display is no longer available."));
         };
         let excluded: Vec<_> = content
             .applications()
@@ -169,13 +200,13 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
             &NSArray::from_retained_slice(&excluded),
             &NSArray::new(),
         );
-        let bounds = display.frame();
-        let scale = SIDE / bounds.size.width.max(bounds.size.height);
+        let bounds = display_bounds(work.id);
+        let scale = SIDE / bounds.width.max(bounds.height);
         if !scale.is_finite() || scale <= 0. {
             return work.emit(Err("Invalid display size."));
         }
-        let width = (bounds.size.width * scale).round().clamp(1., SIDE) as usize;
-        let height = (bounds.size.height * scale).round().clamp(1., SIDE) as usize;
+        let width = (bounds.width * scale).round().clamp(1., SIDE) as usize;
+        let height = (bounds.height * scale).round().clamp(1., SIDE) as usize;
         let config = SCStreamConfiguration::new();
         config.setWidth(width);
         config.setHeight(height);
@@ -191,7 +222,7 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
                 .as_ref()
                 .filter(|_| error.is_null())
                 .ok_or("The main display returned no frame.")
-                .and_then(|sample| encode(sample, width, height));
+                .and_then(|sample| encode(sample, width, height, job.id, bounds));
             job.emit(result);
         });
         SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
@@ -202,7 +233,13 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
     }
 }
 
-fn encode(sample: &CMSampleBuffer, width: usize, height: usize) -> CaptureResult {
+fn encode(
+    sample: &CMSampleBuffer,
+    width: usize,
+    height: usize,
+    display: u32,
+    bounds: DisplayBounds,
+) -> CaptureResult {
     let bad = "Unsupported or protected screen frame.";
     // SAFETY: The sample remains live for the entire callback and no native pointer escapes.
     let image = unsafe { sample.image_buffer() }.ok_or(bad)?;
@@ -239,7 +276,17 @@ fn encode(sample: &CMSampleBuffer, width: usize, height: usize) -> CaptureResult
         return Err(bad);
     }
     let mut hash = DefaultHasher::new();
-    (width, height, &rgb).hash(&mut hash);
+    (
+        display,
+        bounds.x.to_bits(),
+        bounds.y.to_bits(),
+        bounds.width.to_bits(),
+        bounds.height.to_bits(),
+        width,
+        height,
+        &rgb,
+    )
+        .hash(&mut hash);
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 55)
         .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
@@ -247,19 +294,37 @@ fn encode(sample: &CMSampleBuffer, width: usize, height: usize) -> CaptureResult
     Ok(Frame {
         fingerprint: hash.finish(),
         jpeg,
+        display,
+        bounds,
     })
 }
 
 pub(super) struct Point {
     window: Retained<NSWindow>,
     pub until: Instant,
+    motion: Option<(Instant, NSRect, NSRect)>,
 }
 
 impl Point {
-    pub fn show(mtm: MainThreadMarker, x: u16, y: u16, label: &str, now: Instant) -> Option<Self> {
-        let screen = NSScreen::screens(mtm).firstObject()?.frame();
-        let x = screen.origin.x + screen.size.width * f64::from(x) / 1000.;
-        let y = screen.origin.y + screen.size.height * (1. - f64::from(y) / 1000.);
+    pub fn show(
+        mtm: MainThreadMarker,
+        (x, y): (f64, f64),
+        label: &str,
+        animate: bool,
+        ring: bool,
+        now: Instant,
+    ) -> Option<Self> {
+        let main = NSScreen::screens(mtm).firstObject()?.frame();
+        let y = main.size.height - y;
+        let screen = NSScreen::screens(mtm)
+            .iter()
+            .map(|screen| screen.frame())
+            .find(|frame| {
+                x >= frame.origin.x
+                    && x < frame.origin.x + frame.size.width
+                    && y > frame.origin.y
+                    && y <= frame.origin.y + frame.size.height
+            })?;
         let width = 240.;
         let left = x.clamp(
             screen.origin.x,
@@ -290,15 +355,15 @@ impl Point {
         let root = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., width, 48.));
         let anchor = (x - left).clamp(8., width - 8.);
         let center = (y - bottom).clamp(8., 40.);
-        let ring =
+        let marker =
             NSView::initWithFrame(NSView::alloc(mtm), rect(anchor - 8., center - 8., 16., 16.));
-        ring.setWantsLayer(true);
-        if let Some(layer) = ring.layer() {
-            layer.setBorderWidth(3.);
+        marker.setWantsLayer(true);
+        if let Some(layer) = marker.layer() {
+            layer.setBorderWidth(if ring { 3. } else { 1. });
             layer.setCornerRadius(8.);
             layer.setBorderColor(Some(&NSColor::systemYellowColor().CGColor()));
         }
-        root.addSubview(&ring);
+        root.addSubview(&marker);
         let tip = NSTextField::labelWithString(&NSString::from_str(label), mtm);
         tip.setFrame(rect(
             4.,
@@ -311,11 +376,41 @@ impl Point {
         tip.setTextColor(Some(&NSColor::whiteColor()));
         root.addSubview(&tip);
         window.setContentView(Some(&root));
+        let motion = if animate {
+            let pointer = objc2_app_kit::NSEvent::mouseLocation();
+            let from = rect(pointer.x - anchor, pointer.y - center, width, 48.);
+            let to = rect(left, bottom, width, 48.);
+            window.setFrame_display(from, true);
+            Some((now, from, to))
+        } else {
+            None
+        };
         window.orderFrontRegardless();
         Some(Self {
             window,
             until: now + Duration::from_secs(4),
+            motion,
         })
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if let Some((start, from, to)) = self.motion {
+            let portion = (now.duration_since(start).as_secs_f64() / 0.15).min(1.);
+            let t = 1. - (1. - portion).powi(3);
+            let mix = |a, b| a + (b - a) * t;
+            self.window.setFrame_display(
+                rect(
+                    mix(from.origin.x, to.origin.x),
+                    mix(from.origin.y, to.origin.y),
+                    to.size.width,
+                    to.size.height,
+                ),
+                true,
+            );
+            if portion >= 1. {
+                self.motion = None;
+            }
+        }
     }
 }
 

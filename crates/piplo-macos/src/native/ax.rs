@@ -455,6 +455,67 @@ fn attribute(node: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     Some(unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) })
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct InputTarget {
+    element: CFRetained<AXUIElement>,
+    pub pid: i32,
+    pub role: String,
+    pub label: String,
+    pub secure: bool,
+}
+
+pub(super) fn input_target(point: Option<(f64, f64)>) -> Option<InputTarget> {
+    // SAFETY: The system-wide element is retained for the observation and uses a bounded IPC timeout.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    if unsafe { system.set_messaging_timeout(0.035) } != AXError::Success {
+        return None;
+    }
+    let element = if let Some((x, y)) = point {
+        let mut result = ptr::null();
+        // SAFETY: Pass one writable out pointer; the successful Copy returns an owned object.
+        if unsafe {
+            system.copy_element_at_position(x as f32, y as f32, NonNull::from(&mut result))
+        } != AXError::Success
+        {
+            return None;
+        }
+        unsafe { CFRetained::from_raw(NonNull::new(result.cast_mut())?) }
+    } else {
+        attribute(&system, "AXFocusedUIElement")?
+            .downcast::<AXUIElement>()
+            .ok()?
+    };
+    let mut pid = 0;
+    // SAFETY: The element is live and the PID output points to writable storage.
+    if unsafe { element.pid(NonNull::from(&mut pid)) } != AXError::Success
+        || pid <= 0
+        || pid == std::process::id() as i32
+    {
+        return None;
+    }
+    let role = text(&element, "AXRole")?;
+    let subrole = text(&element, "AXSubrole").unwrap_or_default();
+    let secure = subrole == "AXSecureTextField" || role == "AXSecureTextField";
+    let label = [
+        "AXTitle",
+        "AXDescription",
+        "AXHelp",
+        "AXPlaceholderValue",
+        "AXIdentifier",
+    ]
+    .into_iter()
+    .filter_map(|key| text(&element, key))
+    .collect::<Vec<_>>()
+    .join(" ");
+    Some(InputTarget {
+        element,
+        pid,
+        role,
+        label,
+        secure,
+    })
+}
+
 fn call_ax(pid: i32) -> Option<CFRetained<AXUIElement>> {
     if !trusted(false) {
         return None;

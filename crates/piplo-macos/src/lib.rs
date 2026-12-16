@@ -8,6 +8,8 @@ mod demo;
 mod desktop_intent;
 #[cfg(any(target_os = "macos", test))]
 mod metrics;
+#[cfg(any(target_os = "macos", test))]
+mod skydive_policy;
 
 #[cfg(target_os = "macos")]
 mod native;

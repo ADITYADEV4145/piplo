@@ -1,10 +1,12 @@
 use super::{
     ax,
     desktop_call::{self, Action, Dispatched, Pending, Resolved},
+    skydive_input::Prepared,
     skydive_screen::{Point, Screen},
     voice_io::VoiceIo,
 };
 use crate::desktop_intent::{self, Intent};
+use crate::skydive_policy::{DisplayBounds, sensitive};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -43,7 +45,7 @@ const REPLY_HOLD: u64 = 80_000_000;
 const MIC_HOLD: u64 = 15_000_000;
 const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
-const DISCLOSURE: &str = "Start streams audio to OpenAI. Stop anytime. Idle timeout: 5 minutes.";
+const DISCLOSURE: &str = "Start sends audio and the display under your pointer to OpenAI.";
 
 thread_local! {
     static PANEL: RefCell<Option<Retained<Panel>>> = const { RefCell::new(None) };
@@ -208,10 +210,10 @@ struct Run {
     ledger: Ledger,
     mic_budget: Reservation,
     reply_budget: Option<Reservation>,
-    approval: Option<Approval<Action>>,
+    approval: Option<Approval<Effect>>,
     readback: Option<Pending>,
     screen: Option<Screen>,
-    last_frame: Option<(u64, String, Instant)>,
+    last_frame: Option<Seen>,
     reply_frame: Option<u64>,
     frame_id: u64,
     point: Option<Point>,
@@ -228,7 +230,22 @@ struct Run {
     interrupted: bool,
     playback: Option<(String, Instant, Instant)>,
     user: String,
+    request: Option<String>,
+    active_request: String,
     reply: String,
+}
+
+enum Effect {
+    Desktop(Action),
+    Input(Box<Prepared>),
+}
+
+struct Seen {
+    fingerprint: u64,
+    id: String,
+    observed: Instant,
+    display: u32,
+    bounds: DisplayBounds,
 }
 
 fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str> {
@@ -323,6 +340,8 @@ impl Run {
             interrupted: false,
             playback: None,
             user: String::new(),
+            request: None,
+            active_request: String::new(),
             reply: String::new(),
         })
     }
@@ -339,8 +358,12 @@ impl Run {
         if !self.mic.healthy() || self.drain.overflowed() != 0 {
             return Err("Microphone disconnected or audio overflowed. Microphone off.");
         }
-        if self.point.as_ref().is_some_and(|point| now >= point.until) {
-            self.point = None;
+        if let Some(point) = &mut self.point {
+            if now >= point.until {
+                self.point = None;
+            } else {
+                point.tick(now);
+            }
         }
         self.screen_tick(panel, now);
         if let Some(event) = self.socket.poll() {
@@ -379,22 +402,8 @@ impl Run {
                         self.socket.send(&realtime::truncate(&id, played_ms));
                     }
                     self.user.clear();
+                    self.request = None;
                     panel.user.setStringValue(&ns_string("You: …"));
-                }
-                Event::Committed(id)
-                    if id == self.item && !self.replying && self.approval.is_none() =>
-                {
-                    self.activity.heard(now);
-                    let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
-                    budget.mark_sent();
-                    self.reply_budget = Some(budget);
-                    self.replying = true;
-                    self.interrupted = false;
-                    self.handled = false;
-                    self.reply_frame = self.last_frame.as_ref().map(|(hash, _, _)| *hash);
-                    self.reply.clear();
-                    panel.reply.setStringValue(&ns_string("Piplo: …"));
-                    self.socket.send(realtime::respond());
                 }
                 Event::UserDelta(text) => {
                     update(&mut self.user, &panel.user, "You", &text);
@@ -406,31 +415,34 @@ impl Run {
                     self.user.clear();
                     update(&mut self.user, &panel.user, "You", &text);
                     if let Some(approval) = self.approval.take() {
-                        if let Some(action) = approval.approve(self.turn, now, &text) {
+                        if let Some(effect) = approval.approve(self.turn, now, &text) {
                             eprintln!("Skydive: dispatching approved desktop action");
-                            match action.dispatch(|| self.socket.at_turn(self.turn)) {
-                                Ok(Dispatched::AwaitingReadback(readback)) => {
-                                    self.readback = Some(readback);
-                                    panel
-                                        .status
-                                        .setStringValue(&ns_string("Checking the result…"));
-                                }
-                                Ok(Dispatched::Verified(status)) | Err(status) => {
-                                    panel.status.setStringValue(&ns_string(status));
-                                }
-                            }
-                            if let Some(screen) = &mut self.screen {
-                                screen.refresh();
-                            }
-                        } else {
-                            panel
-                                .status
-                                .setStringValue(&ns_string("Proposal cancelled. No action."));
+                            self.dispatch(panel, now, effect);
+                            return Ok(());
                         }
+                        panel
+                            .status
+                            .setStringValue(&ns_string("Proposal cancelled. No action."));
+                        if matches!(
+                            text.trim()
+                                .trim_end_matches(['.', '!', '?'])
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "no" | "cancel" | "no piplo"
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    if !text.trim().is_empty() && self.socket.at_turn(self.turn) {
+                        self.request = Some(text);
                     }
                 }
                 Event::ToolCall(id, tool) => {
-                    let status = if self.interrupted || !self.replying || self.handled {
+                    let status = if self.interrupted
+                        || !self.replying
+                        || self.handled
+                        || !self.socket.at_turn(self.turn)
+                    {
                         "Ignored stale or duplicate tool call. No action."
                     } else {
                         self.handled = true;
@@ -439,7 +451,9 @@ impl Run {
                     self.socket.send(&realtime::tool_result(&id, status));
                 }
                 Event::ReplyStarted => eprintln!("Skydive: response started"),
-                Event::ReplyAudio(id, samples) if !self.interrupted => {
+                Event::ReplyAudio(id, samples)
+                    if !self.interrupted && self.socket.at_turn(self.turn) =>
+                {
                     self.mic.play(&samples)?;
                     let duration = Duration::from_secs_f64(
                         samples.len() as f64 / f64::from(realtime::SAMPLE_RATE),
@@ -465,6 +479,22 @@ impl Run {
                 }
                 _ => {}
             }
+        }
+        if !self.replying
+            && self.socket.at_turn(self.turn)
+            && let Some(request) = self.request.take()
+        {
+            let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
+            budget.mark_sent();
+            self.reply_budget = Some(budget);
+            self.replying = true;
+            self.interrupted = false;
+            self.handled = false;
+            self.active_request = request;
+            self.reply_frame = self.last_frame.as_ref().map(|frame| frame.fingerprint);
+            self.reply.clear();
+            panel.reply.setStringValue(&ns_string("Piplo: …"));
+            self.socket.send(realtime::respond());
         }
         if let Some(status) = self.readback.as_ref().and_then(Pending::result) {
             panel.status.setStringValue(&ns_string(status));
@@ -519,32 +549,45 @@ impl Run {
     }
 
     fn propose(&mut self, panel: &ViewState, now: Instant, tool: Option<Tool>) -> &'static str {
+        let frame = self.last_frame.as_ref().filter(|frame| {
+            self.reply_frame == Some(frame.fingerprint)
+                && now.duration_since(frame.observed) < Duration::from_secs(3)
+        });
         let intent = match tool {
             Some(Tool::OpenApp(name)) => Intent::OpenApp(name),
             Some(Tool::OpenUrl(url)) => match desktop_intent::parse(&format!("open {url}")) {
                 Some(Intent::Browse(url)) => Intent::Browse(url),
                 _ => return "Rejected: only valid HTTPS websites are allowed.",
             },
-            Some(Tool::TypeText(text)) => {
+            Some(Tool::Input(input)) => {
                 if !ax::trusted(true) {
                     panel.status.setStringValue(&ns_string(
-                        "Enable Piplo or Terminal in Privacy & Security → Accessibility, then retry typing.",
+                        "Enable Piplo or Terminal in Privacy & Security → Accessibility, then retry the action.",
                     ));
-                    return "Accessibility permission is required for TextEdit insertion.";
+                    return "Accessibility permission is required for desktop input.";
                 }
-                Intent::Type(text)
+                let input =
+                    match Prepared::new(input, frame.map(Seen::geometry), &self.active_request) {
+                        Ok(input) => input,
+                        Err(error) => {
+                            panel.status.setStringValue(&ns_string(error));
+                            return error;
+                        }
+                    };
+                if input.review {
+                    let label = format!("{}? Say Yes to confirm.", input.description);
+                    return self.confirm(panel, now, Effect::Input(Box::new(input)), &label);
+                }
+                return self.dispatch(panel, now, Effect::Input(Box::new(input)));
             }
             Some(Tool::Point { x, y, label }) => {
-                if !self.last_frame.as_ref().is_some_and(|(hash, _, captured)| {
-                    self.reply_frame == Some(*hash)
-                        && now.duration_since(*captured) < Duration::from_secs(3)
-                }) {
+                let Some(location) = frame.and_then(|frame| frame.bounds.point((x, y))) else {
                     return "No fresh matching screen frame. Ask the user to try again.";
-                }
+                };
                 let Some(mtm) = MainThreadMarker::new() else {
                     return "Overlay unavailable.";
                 };
-                self.point = Point::show(mtm, x, y, &label, now);
+                self.point = Point::show(mtm, location, &label, false, false, now);
                 return if self.point.is_some() {
                     "Displayed pointing annotation. No click."
                 } else {
@@ -555,12 +598,12 @@ impl Run {
         };
         match desktop_call::resolve(intent) {
             Ok(Resolved::Preview { action, label }) => {
-                self.approval = Some(Approval::new(self.turn, now, action));
-                panel
-                    .status
-                    .setStringValue(&ns_string(&format!("{label} Say Yes to confirm.")));
-                eprintln!("Skydive: awaiting local desktop approval");
-                "Displayed an exact local preview. Nothing executed; only the user can approve."
+                let effect = Effect::Desktop(action);
+                if sensitive(&self.active_request) || sensitive(&label) {
+                    self.confirm(panel, now, effect, &format!("{label} Say Yes to confirm."))
+                } else {
+                    self.dispatch(panel, now, effect)
+                }
             }
             Ok(Resolved::Read(_)) => "No action available.",
             Err(status) => {
@@ -570,13 +613,75 @@ impl Run {
         }
     }
 
+    fn confirm(
+        &mut self,
+        panel: &ViewState,
+        now: Instant,
+        effect: Effect,
+        label: &str,
+    ) -> &'static str {
+        self.approval = Some(Approval::new(self.turn, now, effect));
+        panel.status.setStringValue(&ns_string(label));
+        "Displayed an exact local preview. Nothing executed; only the user can approve."
+    }
+
+    fn dispatch(&mut self, panel: &ViewState, now: Instant, effect: Effect) -> &'static str {
+        let fresh = || self.socket.at_turn(self.turn);
+        let result = match effect {
+            Effect::Desktop(action) => match action.dispatch(fresh) {
+                Ok(Dispatched::AwaitingReadback(readback)) => {
+                    self.readback = Some(readback);
+                    "Requested the action; waiting for independent verification."
+                }
+                Ok(Dispatched::Verified(status)) | Err(status) => status,
+            },
+            Effect::Input(input) => {
+                let marker = input.marker;
+                let current = self
+                    .last_frame
+                    .as_ref()
+                    .filter(|frame| now.duration_since(frame.observed) < Duration::from_secs(3))
+                    .map(Seen::geometry);
+                let visual = marker.and_then(|(at, click)| {
+                    Point::show(MainThreadMarker::new()?, at, "Piplo", true, click, now)
+                });
+                match input.dispatch(fresh, current) {
+                    Ok(()) => {
+                        self.point = visual;
+                        "Sent desktop input. The resulting effect is not verified."
+                    }
+                    Err(error) => error,
+                }
+            }
+        };
+        if let Some(screen) = &mut self.screen {
+            screen.refresh();
+        }
+        panel.status.setStringValue(&ns_string(result));
+        result
+    }
+
+    fn start_screen(&mut self, panel: &ViewState) {
+        match Screen::start() {
+            Ok(screen) => {
+                self.screen = Some(screen);
+                panel.share.setTitle(&ns_string("Stop screen sharing"));
+                panel.screen_status.setStringValue(&ns_string(
+                    "SCREEN ON · Display under pointer sent to OpenAI",
+                ));
+            }
+            Err(error) => panel.screen_status.setStringValue(&ns_string(error)),
+        }
+    }
+
     fn stop_screen(&mut self, panel: &ViewState) {
         self.screen = None;
         self.point = None;
-        if let Some((_, id, _)) = self.last_frame.take() {
-            self.socket.send(&realtime::delete_item(&id));
+        self.approval = None;
+        if let Some(frame) = self.last_frame.take() {
+            self.socket.send(&realtime::delete_item(&frame.id));
         }
-        panel.share.setTitle(&ns_string("Share main display"));
+        panel.share.setTitle(&ns_string("Share display"));
         panel.screen_status.setStringValue(&ns_string("Screen off"));
     }
 
@@ -596,18 +701,23 @@ impl Run {
                 return;
             }
         };
-        if let Some((hash, _, stamp)) = &mut self.last_frame
-            && *hash == frame.fingerprint
+        if let Some(previous) = &mut self.last_frame
+            && previous.fingerprint == frame.fingerprint
         {
-            *stamp = now;
+            previous.observed = now;
             return;
         }
         self.frame_id += 1;
         let id = format!("piplo_screen_{}", self.frame_id);
         if let Some(wire) = realtime::screen_image(&id, &frame.jpeg) {
-            self.point = None;
-            if let Some((_, old, _)) = self.last_frame.replace((frame.fingerprint, id, now)) {
-                self.socket.send(&realtime::delete_item(&old));
+            if let Some(previous) = self.last_frame.replace(Seen {
+                fingerprint: frame.fingerprint,
+                id,
+                observed: now,
+                display: frame.display,
+                bounds: frame.bounds,
+            }) {
+                self.socket.send(&realtime::delete_item(&previous.id));
             }
             self.socket.send(&wire);
         } else {
@@ -616,6 +726,12 @@ impl Run {
                 .screen_status
                 .setStringValue(&ns_string("Screen frame exceeded the upload limit."));
         }
+    }
+}
+
+impl Seen {
+    fn geometry(&self) -> (u32, DisplayBounds, u64) {
+        (self.display, self.bounds, self.fingerprint)
     }
 }
 
@@ -642,7 +758,7 @@ impl ViewState {
     fn end(&mut self, status: &str) {
         self.run = None;
         self.wave.setStringValue(&ns_string(""));
-        self.share.setTitle(&ns_string("Share main display"));
+        self.share.setTitle(&ns_string("Share display"));
         self.screen_status.setStringValue(&ns_string("Screen off"));
         self.status.setStringValue(&ns_string(status));
         eprintln!("Skydive: {status}");
@@ -683,10 +799,11 @@ define_class!(
             let mut state = self.ivars().borrow_mut();
             if state.run.is_some() { return; }
             match Run::start() {
-                Ok(run) => {
+                Ok(mut run) => {
                     state.user.setStringValue(&ns_string(""));
                     state.reply.setStringValue(&ns_string(""));
                     state.status.setStringValue(&ns_string("Connecting to OpenAI…"));
+                    run.start_screen(&state);
                     state.run = Some(run);
                     eprintln!("Skydive: connecting");
                 }
@@ -707,18 +824,7 @@ define_class!(
             if run.screen.is_some() {
                 run.stop_screen(&state);
             } else {
-                match Screen::start() {
-                    Ok(screen) => {
-                        run.screen = Some(screen);
-                        state.share.setTitle(&ns_string("Stop screen sharing"));
-                        state.screen_status.setStringValue(&ns_string("SCREEN ON · Main display sent to OpenAI"));
-                        eprintln!("Skydive: main display sharing enabled");
-                    }
-                    Err(error) => {
-                        state.screen_status.setStringValue(&ns_string(error));
-                        eprintln!("Skydive: {error}");
-                    }
-                }
+                run.start_screen(&state);
             }
             state.run = Some(run);
         }
@@ -779,7 +885,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
         };
         label(DISCLOSURE, 253., 28.);
         let share = NSButton::initWithFrame(NSButton::alloc(mtm), rect(278., 12., 194., 32.));
-        share.setTitle(&ns_string("Share main display"));
+        share.setTitle(&ns_string("Share display"));
         root.addSubview(&share);
         let state = ViewState {
             window,
@@ -789,7 +895,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
             reply: label("", 54., 48.),
             share: share.clone(),
             screen_status: label(
-                "Screen off · Share main display sends visible content to OpenAI.",
+                "Screen off · Starting shares the display under your pointer.",
                 215.,
                 34.,
             ),

@@ -15,6 +15,7 @@ mod report_demo;
 mod report_status;
 mod shortcuts;
 mod skydive;
+mod skydive_input;
 mod skydive_screen;
 mod voice_fixture;
 mod voice_io;
