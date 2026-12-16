@@ -21,6 +21,13 @@ pub fn run_fixture() -> u8 {
 }
 
 #[cfg(target_os = "macos")]
-pub fn run_action_fixture(scripted: bool) -> u8 {
-    native::run_action_fixture(scripted)
+pub enum FixtureMode {
+    Semantic,
+    Scripted,
+    ForegroundDrive,
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_action_fixture(mode: FixtureMode) -> u8 {
+    native::run_action_fixture(mode)
 }

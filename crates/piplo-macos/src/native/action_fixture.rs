@@ -1,4 +1,5 @@
 use super::ax::ChangeWatch;
+use crate::FixtureMode;
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
@@ -20,7 +21,7 @@ use piplo_actions::{
 };
 use piplo_perception::{Scope, Window};
 use piplo_policy::{Denial, Progress, Session, Staged};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -29,6 +30,43 @@ const REQUEST: &str = "Filter reports to December and open the latest draft";
 const TRIALS: usize = 30;
 const NOTE: &str = "Review December reports";
 const PAGE_OFFSET: f64 = 20.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClickTarget {
+    document: DocumentId,
+    frame: NSRect,
+}
+
+impl ClickTarget {
+    fn point(self) -> NSPoint {
+        NSPoint::new(
+            self.frame.origin.x + self.frame.size.width / 2.,
+            self.frame.origin.y + self.frame.size.height / 2.,
+        )
+    }
+}
+
+#[derive(Default)]
+struct LocalButton(Cell<Option<DocumentId>>);
+
+impl LocalButton {
+    fn press(&self, target: DocumentId) -> LocalPress<'_> {
+        self.0.set(Some(target));
+        LocalPress(self)
+    }
+
+    fn release(&self) -> Option<DocumentId> {
+        self.0.take()
+    }
+}
+
+struct LocalPress<'a>(&'a LocalButton);
+
+impl Drop for LocalPress<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 thread_local! {
     static FIXTURE_CONTROLLER: RefCell<Option<Weak<Controller>>> = const { RefCell::new(None) };
 }
@@ -94,9 +132,65 @@ struct Fixture {
     user_epoch: u64,
     rotation: usize,
     tied: bool,
+    foreground_drive: bool,
+    click_confirmation: Option<ClickTarget>,
+    drive_button: LocalButton,
 }
 
 impl Fixture {
+    fn click_target(&self, id: DocumentId) -> Option<ClickTarget> {
+        let index = ROWS.iter().position(|row| row.0 == id)?;
+        let view = &self.rows[index];
+        if view.isHidden()
+            || !view.isEnabled()
+            || !self.window.isKeyWindow()
+            || !NSApplication::sharedApplication(self.window.mtm()).isActive()
+        {
+            return None;
+        }
+        let target = ClickTarget {
+            document: id,
+            frame: view.convertRect_toView(view.bounds(), None),
+        };
+        self.hit_row(target.point())
+            .filter(|hit| *hit == id)
+            .map(|_| target)
+    }
+
+    fn hit_row(&self, location_in_window: NSPoint) -> Option<DocumentId> {
+        let root = self.window.contentView()?;
+        // SAFETY: The window owns its attached content view and ancestor hierarchy on this thread.
+        let parent = unsafe { root.superview() }?;
+        let point = parent.convertPoint_fromView(location_in_window, None);
+        let hit = root.hitTest(point)?;
+        self.rows.iter().zip(ROWS).find_map(|(row, (id, _, _, _))| {
+            let view: &NSView = row;
+            std::ptr::eq(view, &*hit).then_some(id)
+        })
+    }
+
+    fn click(&self, id: DocumentId) -> Option<DocumentId> {
+        let target = self
+            .click_confirmation
+            .filter(|confirmed| confirmed.document == id)?;
+        (self.click_target(id)? == target).then_some(())?;
+        let event = |kind| {
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, target.point(), NSEventModifierFlags::empty(), 0.,
+                self.window.windowNumber(), None, 0, 1, 0.,
+            )
+        };
+        let down = event(NSEventType::LeftMouseDown)?;
+        let up = event(NSEventType::LeftMouseUp)?;
+        // Deliver privately rather than posting to the event queue or the WindowServer.
+        let down = self
+            .hit_row(down.locationInWindow())
+            .filter(|hit| *hit == id)?;
+        let _press = self.drive_button.press(down);
+        let up = self.hit_row(up.locationInWindow())?;
+        (self.drive_button.release() == Some(up)).then_some(up)
+    }
+
     fn set_filter(&mut self, filter: Filter) {
         self.filter.setStringValue(&ns(match filter {
             Filter::All => "Filter: all months",
@@ -232,6 +326,14 @@ impl FixtureCapability for Fixture {
                 }
             }
             Operation::ActivateElement(document) => {
+                let document = if self.foreground_drive {
+                    let Some(hit) = self.click(document) else {
+                        return Submission::Rejected;
+                    };
+                    hit
+                } else {
+                    document
+                };
                 let Some((id, name, _, _)) = ROWS.iter().find(|row| row.0 == document) else {
                     return Submission::Rejected;
                 };
@@ -270,6 +372,7 @@ struct State {
     fixture: Fixture,
     session: Option<Session>,
     shown: Option<Proposal>,
+    shown_click: Option<ClickTarget>,
     timer: Option<Retained<NSTimer>>,
     field: Retained<NSTextField>,
     status: Retained<NSTextField>,
@@ -289,10 +392,12 @@ impl State {
 
     fn clear_proposal(&mut self) {
         self.shown = None;
+        self.shown_click = None;
         self.approve.setEnabled(false);
     }
 
     fn stop(&mut self, started: Instant, reason: &str) -> Option<u128> {
+        self.fixture.drive_button.release();
         let session = self.session.as_mut()?;
         let progress = session.cancel();
         let inhibit = started.elapsed().as_nanos();
@@ -388,6 +493,15 @@ impl State {
         };
         match session.stage(proposal, observed, now) {
             Ok(Staged::Approve) => {
+                if let Operation::ActivateElement(id) = proposal.operation
+                    && self.fixture.foreground_drive
+                {
+                    self.shown_click = self.fixture.click_target(id);
+                    if self.shown_click.is_none() {
+                        self.fail(Denial::Changed);
+                        return;
+                    }
+                }
                 self.shown = Some(proposal);
                 self.approve.setEnabled(true);
                 self.message(&match proposal.operation {
@@ -398,7 +512,15 @@ impl State {
                         "Approve: restore the previous filter (all months)".into()
                     }
                     Operation::ActivateElement(id) => {
-                        format!("Approve: open December draft #{}", id.0)
+                        if let Some(click) = self.shown_click {
+                            let point = click.point();
+                            format!(
+                                "Approve Drive click: draft #{} at ({:.0}, {:.0})",
+                                id.0, point.x, point.y
+                            )
+                        } else {
+                            format!("Approve: open December draft #{}", id.0)
+                        }
                     }
                     Operation::InsertText(_) => format!("Approve: insert fixture note ‘{NOTE}’"),
                     Operation::Scroll(page) => format!("Approve: scroll to {page:?} report page"),
@@ -561,7 +683,11 @@ impl Controller {
             NSEventType::LeftMouseDown
                 | NSEventType::RightMouseDown
                 | NSEventType::OtherMouseDown
+                | NSEventType::LeftMouseDragged
+                | NSEventType::RightMouseDragged
+                | NSEventType::OtherMouseDragged
                 | NSEventType::KeyDown
+                | NSEventType::FlagsChanged
                 | NSEventType::ScrollWheel
         ) {
             return false;
@@ -589,16 +715,19 @@ impl Controller {
         let mut owner = self.ivars().borrow_mut();
         let state = &mut *owner;
         let Some(proposal) = state.shown else { return };
+        let click = state.shown_click;
         state.clear_proposal();
         state.undo.setEnabled(false);
         let Some(session) = state.session.as_mut() else {
             return;
         };
         let started = Instant::now();
-        match session
+        state.fixture.click_confirmation = click;
+        let result = session
             .approve(proposal, started)
-            .and_then(|token| session.dispatch(token, &mut state.fixture, Instant::now()))
-        {
+            .and_then(|token| session.dispatch(token, &mut state.fixture, Instant::now()));
+        state.fixture.click_confirmation = None;
+        match result {
             Ok(receipt) => {
                 state.dispatched = Some(started);
                 state.message(&format!(
@@ -856,11 +985,13 @@ fn hits(button: &NSButton, point: NSPoint) -> bool {
         && point.y < frame.origin.y + frame.size.height
 }
 
-pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
+pub(crate) fn run_action_fixture(mode: FixtureMode) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
     };
     autoreleasepool(|_| {
+        let scripted = matches!(mode, FixtureMode::Scripted);
+        let foreground_drive = matches!(mode, FixtureMode::ForegroundDrive);
         let app = NSApplication::sharedApplication(mtm);
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return 1;
@@ -874,7 +1005,11 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
                 backing: NSBackingStoreType::Buffered,
                 defer: false]
         };
-        window.setTitle(&ns("Piplo · Verified action fixture (synthetic data)"));
+        window.setTitle(&ns(if foreground_drive {
+            "Piplo · Foreground Drive fixture (synthetic data)"
+        } else {
+            "Piplo · Verified action fixture (synthetic data)"
+        }));
         let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
         window.setContentView(Some(&root));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(18., 290., 540., 26.));
@@ -931,6 +1066,9 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
             user_epoch: 0,
             rotation: 0,
             tied: false,
+            foreground_drive,
+            click_confirmation: None,
+            drive_button: LocalButton::default(),
         };
         fixture.reset();
         fixture.reorder();
@@ -938,6 +1076,7 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
             fixture,
             session: None,
             shown: None,
+            shown_click: None,
             timer: None,
             field: field.clone(),
             status,
@@ -1056,4 +1195,25 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
 
 fn ns(text: &str) -> Retained<NSString> {
     NSString::from_str(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_drive_button_releases_after_scope_exit_and_unwind() {
+        let drive_button = LocalButton::default();
+        {
+            let _press = drive_button.press(DocumentId(12));
+            assert_eq!(drive_button.0.get(), Some(DocumentId(12)));
+        }
+        assert_eq!(drive_button.release(), None);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _press = drive_button.press(DocumentId(12));
+            panic!("fixture panic");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(drive_button.release(), None);
+    }
 }
