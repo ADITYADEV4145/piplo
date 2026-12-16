@@ -179,12 +179,20 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn release_unsent(mut self) {
+        self.sent = false;
+    }
+
     pub fn mark_sent(&mut self) {
         self.sent = true;
     }
 
     pub fn reconcile(mut self, actual: Usage) -> Result<(), BudgetError> {
         self.settle(self.rate.quote(actual))
+    }
+
+    pub(crate) fn reconcile_credits(mut self, credits: u64) -> Result<(), BudgetError> {
+        self.settle(credits.checked_mul(1_000_000))
     }
 
     fn settle(&mut self, provider: Option<u64>) -> Result<(), BudgetError> {

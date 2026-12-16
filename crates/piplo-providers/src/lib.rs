@@ -1,1 +1,20 @@
 pub mod ledger;
+mod protocol;
+mod session;
+mod transport;
+
+pub use protocol::{Fields, Image, Provider};
+pub use session::{Client, Preview, Profile, RequestError, Session};
+pub use transport::{Credentials, Keychain, Transport};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidInput,
+    InvalidResponse,
+    Truncated,
+    Deadline,
+    Canceled,
+    RateLimited,
+    CredentialUnavailable,
+    Unavailable,
+}

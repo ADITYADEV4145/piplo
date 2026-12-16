@@ -1,0 +1,382 @@
+use crate::{
+    Credentials, Error, Fields, Provider, Transport,
+    ledger::{BudgetError, Caps, Ledger, Rate, Unit, Usage},
+    protocol::{MAX_OUTPUT, Reply},
+    transport::check,
+};
+use piplo_models::{Budget, Cancellation, Decision};
+use piplo_perception::Scope;
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+const JEV: Rate = Rate {
+    dated: "2026-12-16",
+    unit: Unit::MicroCredit,
+    input: 630,
+    cached_input: 630,
+    output: 0,
+    image: None,
+    audio_millis: None,
+    minimum: 1_000_000,
+};
+const OPENAI: Rate = Rate {
+    dated: "2026-12-16",
+    unit: Unit::NanoUsd,
+    input: 2_500,
+    cached_input: 250,
+    output: 15_000,
+    image: Some(0),
+    audio_millis: None,
+    minimum: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Profile {
+    #[default]
+    Offline,
+    Hybrid,
+    Cloud,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestError {
+    Offline,
+    ImageConsent,
+    Stale,
+    Busy,
+    Provider(Error),
+    Budget(BudgetError),
+}
+
+impl From<Error> for RequestError {
+    fn from(error: Error) -> Self {
+        Self::Provider(error)
+    }
+}
+
+impl From<BudgetError> for RequestError {
+    fn from(error: BudgetError) -> Self {
+        Self::Budget(error)
+    }
+}
+
+struct Generation {
+    cancel: Cancellation,
+    in_flight: bool,
+}
+
+#[derive(Default)]
+struct State {
+    profile: Profile,
+    scope: Option<Scope>,
+    generation: Option<Arc<Mutex<Generation>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[derive(Default)]
+pub struct Session {
+    state: Mutex<State>,
+}
+
+pub struct Preview {
+    provider: Provider,
+    fields: Fields,
+    wire: Vec<u8>,
+    generation: Arc<Mutex<Generation>>,
+}
+
+impl Preview {
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+    pub fn fields(&self) -> &Fields {
+        &self.fields
+    }
+    pub fn bytes(&self) -> usize {
+        self.wire.len()
+    }
+    pub fn worst_case(&self) -> Option<(Unit, u64)> {
+        let (rate, ceiling) = self.pricing();
+        rate.worst_case(ceiling).map(|amount| (rate.unit, amount))
+    }
+
+    fn pricing(&self) -> (Rate, Usage) {
+        let rate = match self.provider {
+            Provider::Jev => JEV,
+            Provider::OpenAi => OPENAI,
+        };
+        let images = u64::from(self.fields.image.is_some());
+        let input = self.wire.len() as u64 + 4096 + images * 4096;
+        // Jev charges at least one whole credit; round the reservation up to the next credit.
+        let rate = if self.provider == Provider::Jev {
+            Rate {
+                minimum: (input * JEV.input).div_ceil(1_000_000) * 1_000_000,
+                ..rate
+            }
+        } else {
+            rate
+        };
+        (
+            rate,
+            Usage {
+                input,
+                images,
+                output: MAX_OUTPUT,
+                ..Usage::default()
+            },
+        )
+    }
+}
+
+impl Session {
+    pub fn set_context(&self, profile: Profile, scope: Scope) {
+        let mut state = lock(&self.state);
+        if state.profile != profile || state.scope != Some(scope) {
+            Self::invalidate(&mut state);
+            state.profile = profile;
+            state.scope = Some(scope);
+        }
+    }
+
+    fn invalidate(state: &mut State) {
+        if let Some(generation) = state.generation.take() {
+            lock(&generation).cancel.stop();
+        }
+    }
+
+    pub fn stop(&self) {
+        Self::invalidate(&mut lock(&self.state));
+    }
+
+    pub fn preview(
+        &self,
+        provider: Provider,
+        fields: Fields,
+        allow_image: bool,
+    ) -> Result<Preview, RequestError> {
+        let mut state = lock(&self.state);
+        if state.profile == Profile::Offline {
+            return Err(RequestError::Offline);
+        }
+        if state.scope.is_none() {
+            return Err(RequestError::Stale);
+        }
+        if fields.image.is_some() && !allow_image {
+            return Err(RequestError::ImageConsent);
+        }
+        let wire = fields.encode(provider)?;
+        let generation = state
+            .generation
+            .get_or_insert_with(|| {
+                Arc::new(Mutex::new(Generation {
+                    cancel: Cancellation::default(),
+                    in_flight: false,
+                }))
+            })
+            .clone();
+        Ok(Preview {
+            provider,
+            fields,
+            wire,
+            generation,
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Flight(Arc<Mutex<Generation>>);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        lock(&self.0).in_flight = false;
+    }
+}
+
+pub struct Client<C> {
+    credentials: C,
+    transport: Transport,
+    ledger: Ledger,
+}
+
+impl<C: Credentials> Client<C> {
+    pub fn new(credentials: C, ledger: Ledger) -> Self {
+        Self {
+            credentials,
+            transport: Transport::default(),
+            ledger,
+        }
+    }
+
+    pub fn call(
+        &self,
+        preview: Preview,
+        day: u64,
+        task: u64,
+        caps: Caps,
+        timeout: Duration,
+    ) -> Result<Decision, RequestError> {
+        self.call_with(
+            preview,
+            day,
+            task,
+            caps,
+            timeout,
+            |provider, wire, budget| {
+                let key = self.credentials.key(provider)?;
+                self.transport.send(provider, &key, wire, budget)
+            },
+        )
+    }
+
+    fn call_with(
+        &self,
+        preview: Preview,
+        day: u64,
+        task: u64,
+        caps: Caps,
+        timeout: Duration,
+        send: impl FnOnce(Provider, &[u8], &Budget) -> Result<Reply, Error>,
+    ) -> Result<Decision, RequestError> {
+        let budget = {
+            let mut generation = lock(&preview.generation);
+            let budget = Budget {
+                deadline: Instant::now() + timeout.min(Duration::from_secs(25)),
+                cancellation: generation.cancel.clone(),
+            };
+            check(&budget)?;
+            if generation.in_flight {
+                return Err(RequestError::Busy);
+            }
+            generation.in_flight = true;
+            budget
+        };
+        let _flight = Flight(preview.generation.clone());
+        let (rate, ceiling) = preview.pricing();
+        let mut reservation = self.ledger.reserve(day, task, Some(rate), ceiling, caps)?;
+        check(&budget)?;
+        reservation.mark_sent();
+        let reply = send(preview.provider, &preview.wire, &budget);
+        match reply {
+            Ok(reply) => {
+                if let Some(credits) = reply.credits.filter(|_| preview.provider == Provider::Jev) {
+                    reservation.reconcile_credits(credits)?;
+                } else if let Some(usage) =
+                    reply.usage.filter(|_| preview.provider == Provider::OpenAi)
+                {
+                    reservation.reconcile(usage)?;
+                }
+                check(&budget)?;
+                Ok(preview.fields.decision(&reply.choice?)?)
+            }
+            Err(Error::CredentialUnavailable) => {
+                reservation.release_unsent();
+                Err(Error::CredentialUnavailable.into())
+            }
+            Err(error) => {
+                check(&budget)?;
+                Err(error.into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use piplo_models::CandidateId;
+    use piplo_perception::Window;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const SCOPE: Scope = Scope {
+        window: Window {
+            pid: 1,
+            process_started: 1,
+            id: 1,
+        },
+        generation: 1,
+    };
+    const CAPS: Caps = Caps {
+        per_task: 20_000_000,
+        daily: 40_000_000,
+    };
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn fields() -> Fields {
+        Fields {
+            request: "Find the report for the final month".into(),
+            candidates: vec![(CandidateId(1), "December report".into())],
+            image: None,
+        }
+    }
+
+    #[test]
+    fn offline_and_changed_context_never_reach_transport() {
+        let session = Session::default();
+        assert!(matches!(
+            session.preview(Provider::Jev, fields(), false),
+            Err(RequestError::Offline)
+        ));
+        session.set_context(Profile::Hybrid, SCOPE);
+        let preview = session.preview(Provider::Jev, fields(), false).unwrap();
+        session.set_context(Profile::Offline, SCOPE);
+        let ledger = Ledger::default();
+        let client = Client::new(crate::Keychain, ledger.clone());
+        assert_eq!(
+            client.call_with(preview, 1, 1, CAPS, TIMEOUT, |_, _, _| panic!(
+                "transport called"
+            )),
+            Err(Error::Canceled.into())
+        );
+        assert_eq!(ledger.day(1, Unit::MicroCredit), Default::default());
+    }
+
+    #[test]
+    fn concurrent_duplicate_is_collapsed_and_late_reply_cannot_propose() {
+        let session = Session::default();
+        session.set_context(Profile::Cloud, SCOPE);
+        let preview = || session.preview(Provider::Jev, fields(), false).unwrap();
+        let ledger = Ledger::default();
+        let client = Client::new(crate::Keychain, ledger.clone());
+        let admitted = AtomicUsize::new(0);
+        let gate = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _| {
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    gate.wait();
+                    gate.wait();
+                    Ok(Reply {
+                        choice: Ok("candidate_1".into()),
+                        usage: None,
+                        credits: Some(1),
+                    })
+                })
+            });
+            gate.wait();
+            assert_eq!(
+                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _| panic!(
+                    "duplicate sent"
+                )),
+                Err(RequestError::Busy)
+            );
+            session.stop();
+            gate.wait();
+            assert_eq!(request.join().unwrap(), Err(Error::Canceled.into()));
+        });
+        assert_eq!(admitted.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.day(1, Unit::MicroCredit).provider, 1_000_000);
+    }
+}
