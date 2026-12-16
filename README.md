@@ -30,6 +30,12 @@ cargo run --locked -p piplo-desktop -- --action-fixture
 
 Type `Filter reports to December and open the latest draft`. Approve the filter, then approve the proposed draft. The fixture reorders its rows and verifies document **#12** from the resulting view. Use **Toggle tie** before a request to test ambiguity, or **Stop** / Escape to revoke the pending step. Add `--foreground-drive` after `--action-fixture` to opt into a confirmed click inside the fixture, or `--background-ax` to use only Accessibility for dispatch. No other app is changed. See the [P03 Mac checklist](docs/p03-mac-verification.md).
 
+## Try the local voice fixture
+
+On Apple Silicon macOS, run `cargo run --release --locked -p piplo-desktop -- --voice-fixture`.
+Typed commands work without a model. For voice, follow the [P04 model setup and Mac checklist](docs/p04-mac-verification.md).
+The microphone starts only on request, and the fixture can change only its own report display.
+
 ## Try the offline demo
 
 ```sh
@@ -47,7 +53,7 @@ Replay emits deterministic JSONL; the benchmark emits a JSON object with measure
 
 ## Development
 
-Install [Rustup](https://rustup.rs/). This workspace selects Rust 1.94.1 and has no platform-specific prerequisites for the portable checks.
+Install [Rustup](https://rustup.rs/). This workspace selects Rust 1.95.0 and has no platform-specific prerequisites for the portable checks.
 
 ```sh
 cargo fmt --all -- --check
