@@ -171,6 +171,10 @@ mod tests {
     #[test]
     fn skydive_shortcuts_only_handle_standalone_open_requests() {
         assert_eq!(
+            skydive_fast_path("Open Calculator."),
+            Some(Intent::OpenApp("Calculator".into()))
+        );
+        assert_eq!(
             skydive_fast_path("Open Safari."),
             Some(Intent::OpenApp("Safari".into()))
         );

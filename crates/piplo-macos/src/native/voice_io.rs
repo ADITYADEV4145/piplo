@@ -141,6 +141,16 @@ impl VoiceIo {
             io.engine
                 .startAndReturnError()
                 .map_err(|error| format!("start audio engine ({rate} Hz): {error}"))?;
+            if voice_processing
+                && (!io.mic.isVoiceProcessingEnabled()
+                    || io.mic.isVoiceProcessingBypassed()
+                    || !output.isVoiceProcessingEnabled())
+            {
+                return Err(
+                    "The active audio graph did not retain input and output voice processing."
+                        .into(),
+                );
+            }
             Ok((io, drain))
         }
     }

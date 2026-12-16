@@ -234,11 +234,12 @@ impl Socket {
 
     fn log_server_error(&self, error: &realtime::ServerError) {
         eprintln!(
-            "Skydive: server {}: type={:?} code={:?} message={:?}",
+            "Skydive: server {}: type={:?} code={:?} message={:?} reason={:?}",
             error.event,
             self.redact(&error.kind),
             self.redact(&error.code),
-            self.redact(&error.message)
+            self.redact(&error.message),
+            error.reason.as_deref().map(|reason| self.redact(reason))
         );
     }
 
@@ -313,6 +314,7 @@ struct Run {
     last_task_narration: Option<Instant>,
     readback: Option<(Pending, Instant)>,
     screen: Option<Screen>,
+    pending_screen: Option<(super::skydive_screen::Frame, Instant)>,
     last_frame: Option<Seen>,
     reply_frame: Option<u64>,
     frame_id: u64,
@@ -323,6 +325,7 @@ struct Run {
     capture_watchdog: realtime::CaptureWatchdog,
     ready: bool,
     processed: bool,
+    allow_barge_in: bool,
     pcm: Vec<i16>,
     connecting_audio: realtime::ConnectingAudio,
     overflows: u64,
@@ -334,6 +337,8 @@ struct Run {
     playback: Option<(String, Instant, Instant)>,
     jitter: Option<(String, Instant, Vec<f32>)>,
     speech_ended: Option<Instant>,
+    response_sent: Option<Instant>,
+    debug_transcript: bool,
     user_speaking: bool,
     user: String,
     request_queued: bool,
@@ -631,6 +636,7 @@ impl Run {
             last_task_narration: None,
             readback: None,
             screen: None,
+            pending_screen: None,
             last_frame: None,
             reply_frame: None,
             frame_id: 0,
@@ -641,6 +647,7 @@ impl Run {
             capture_watchdog: realtime::CaptureWatchdog::new(now),
             ready: false,
             processed,
+            allow_barge_in: std::env::var("PIPLO_SKYDIVE_BARGE_IN").as_deref() == Ok("1"),
             pcm: Vec::with_capacity(FRAME),
             connecting_audio: realtime::ConnectingAudio::default(),
             overflows: 0,
@@ -652,6 +659,8 @@ impl Run {
             playback: None,
             jitter: None,
             speech_ended: None,
+            response_sent: None,
+            debug_transcript: std::env::var("PIPLO_DEBUG_TRANSCRIPT").as_deref() == Ok("1"),
             user_speaking: false,
             user: String::new(),
             request_queued: false,
@@ -707,7 +716,6 @@ impl Run {
                 point.tick(now);
             }
         }
-        self.screen_tick(panel, now);
         for _ in 0..32 {
             let Some(event) = self.socket.poll() else {
                 break;
@@ -730,11 +738,13 @@ impl Run {
                     for frame in self.connecting_audio.take() {
                         self.socket.send_audio(&frame);
                     }
-                    panel.status.setStringValue(&ns_string(if self.processed {
-                        "MIC ON · Listening · Barge-in available"
-                    } else {
-                        "MIC ON · Listening · Wait for replies; barge-in unavailable"
-                    }));
+                    panel.status.setStringValue(&ns_string(
+                        if self.processed && self.allow_barge_in {
+                            "MIC ON · Listening · Barge-in available"
+                        } else {
+                            "MIC ON · Listening · Mic pauses during speaker playback"
+                        },
+                    ));
                 }
                 Event::SpeechStarted(id) => {
                     self.activity.heard(now);
@@ -762,6 +772,7 @@ impl Run {
                     }
                     let unplayed = self.jitter.take();
                     self.speech_ended = None;
+                    self.response_sent = None;
                     self.interrupted = self.replying;
                     if self.replying {
                         self.socket.send(realtime::cancel_response());
@@ -795,7 +806,23 @@ impl Run {
                 Event::UserDelta(id, text) if id == self.item => {
                     update(&mut self.user, &panel.user, "You", &text);
                 }
+                Event::UserDone(id, text) if id != self.item => {
+                    eprintln!("Skydive: ignored final transcript for a superseded turn");
+                    if self.debug_transcript {
+                        eprintln!(
+                            "Skydive: local transcript (superseded): text={:?}",
+                            self.socket.redact(&text)
+                        );
+                    }
+                }
                 Event::UserDone(id, text) if id == self.item => {
+                    if self.debug_transcript {
+                        eprintln!(
+                            "Skydive: local transcript turn {}: text={:?}",
+                            self.turn,
+                            self.socket.redact(&text)
+                        );
+                    }
                     if realtime::stop_word(&text) {
                         return Err("Stopped by voice. Microphone off.");
                     }
@@ -821,9 +848,11 @@ impl Run {
                         }
                     }
                     if !self.socket.at_turn(self.turn) {
+                        eprintln!("Skydive: final transcript superseded by a newer speech onset");
                         return Ok(());
                     }
                     if let Some(intent) = desktop_intent::skydive_fast_path(&text) {
+                        eprintln!("Skydive: matched local {}", intent.kind());
                         self.handled = true;
                         self.request_queued = false;
                         let status = self.propose_desktop(panel, now, intent, sensitive(&text));
@@ -871,6 +900,12 @@ impl Run {
                         eprintln!(
                             "Skydive: speech end -> first audio {} ms",
                             now.duration_since(ended).as_millis()
+                        );
+                    }
+                    if let Some(sent) = self.response_sent.take() {
+                        eprintln!(
+                            "Skydive: response.create -> first audio {} ms",
+                            sent.elapsed().as_millis()
                         );
                     }
                     if self.playback.is_some() {
@@ -947,6 +982,7 @@ impl Run {
             && self.socket.at_turn(self.turn)
             && (self.request_queued || narration.is_some())
         {
+            let reserve_started = Instant::now();
             let Ok(mut budget) = cloud_hold(&self.ledger, REPLY_HOLD, self.budget_cap) else {
                 self.pause_budget(panel);
                 return Ok(());
@@ -969,6 +1005,16 @@ impl Run {
             self.reply_frame = self.last_frame.as_ref().map(|frame| frame.fingerprint);
             self.reply.clear();
             panel.reply.setStringValue(&ns_string("Piplo: …"));
+            let sent = Instant::now();
+            self.response_sent = Some(sent);
+            if let Some(ended) = self.speech_ended {
+                eprintln!(
+                    "Skydive: speech end -> response.create {} ms (local setup {} ms; {} writes pending)",
+                    sent.saturating_duration_since(ended).as_millis(),
+                    sent.duration_since(reserve_started).as_millis(),
+                    self.socket.sends.load(Ordering::Acquire),
+                );
+            }
             self.socket.send(&narration.map_or_else(
                 || realtime::respond_for_turn(self.turn),
                 |status| realtime::task_narration(self.turn, status),
@@ -1007,6 +1053,7 @@ impl Run {
         {
             self.playback = None;
         }
+        self.screen_tick(panel, now);
         Ok(())
     }
 
@@ -1056,12 +1103,14 @@ impl Run {
         self.reopen_capture_on_ready = true;
         self.jitter = None;
         self.speech_ended = None;
+        self.response_sent = None;
         self.playback = None;
         self.replying = false;
         self.reply_budget = None;
         self.readback = None;
         self.point = None;
         self.last_frame = None;
+        self.pending_screen = None;
         self.reply_frame = None;
         self.retry_at = Some(now + self.retry_backoff.next_delay());
         self.reset_audio();
@@ -1131,7 +1180,11 @@ impl Run {
             // A full queue proves input arrived, and the queued (oldest) samples were discarded.
             self.capture_watchdog.observed(now);
         }
-        if !self.processed && (self.replying || self.playback.is_some() || self.jitter.is_some()) {
+        if realtime::gate_playback_capture(
+            self.processed,
+            self.allow_barge_in,
+            self.playback.is_some() || self.jitter.is_some(),
+        ) {
             if self.drain.next_frame().is_some() {
                 self.capture_watchdog.observed(now);
             } else if self.capture_watchdog.stalled(now) {
@@ -1141,13 +1194,9 @@ impl Run {
             self.drain.clear();
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
-            panel
-                .wave
-                .setStringValue(&ns_string(if self.playback.is_some() {
-                    "Speaking · Microphone gated"
-                } else {
-                    "Thinking · Microphone gated"
-                }));
+            panel.wave.setStringValue(&ns_string(
+                "Speaking · Microphone gated against speaker echo",
+            ));
             return;
         }
         for _ in 0..4096 {
@@ -1435,6 +1484,7 @@ impl Run {
 
     fn stop_screen(&mut self, panel: &ViewState) {
         self.screen = None;
+        self.pending_screen = None;
         self.point = None;
         self.approval = None;
         self.grounding = None;
@@ -1453,26 +1503,37 @@ impl Run {
         let interval = realtime::screen_interval(
             self.user_speaking || self.replying || self.readback.is_some(),
         );
-        let Some(result) = self
+        match self
             .screen
             .as_mut()
             .and_then(|screen| screen.poll(now, interval))
-        else {
-            return;
-        };
-        let frame = match result {
-            Ok(frame) => frame,
-            Err(error) => {
+        {
+            Some(Ok(frame)) => self.pending_screen = Some((frame, now)),
+            Some(Err(error)) => {
                 self.stop_screen(panel);
                 panel.screen_status.setStringValue(&ns_string(error));
                 eprintln!("Skydive: {error}");
                 return;
             }
+            None => {}
+        }
+        // Keep new image writes out of the speech and first-audio critical path.
+        if self.user_speaking
+            || self.request_queued
+            || self.replying
+            || self
+                .speech_ended
+                .is_some_and(|ended| now.duration_since(ended) < Duration::from_millis(400))
+        {
+            return;
+        }
+        let Some((frame, observed)) = self.pending_screen.take() else {
+            return;
         };
         if let Some(previous) = &mut self.last_frame
             && previous.fingerprint == frame.fingerprint
         {
-            previous.observed = now;
+            previous.observed = observed;
             return;
         }
         self.frame_id += 1;
@@ -1481,7 +1542,7 @@ impl Run {
             if let Some(previous) = self.last_frame.replace(Seen {
                 fingerprint: frame.fingerprint,
                 id,
-                observed: now,
+                observed,
                 bounds: frame.bounds,
             }) {
                 self.socket.send(&realtime::delete_item(&previous.id));
