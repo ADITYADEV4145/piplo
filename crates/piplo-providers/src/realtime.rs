@@ -44,6 +44,7 @@ pub fn configure() -> String {
                 function("drag", "Drag from x,y to to_x,to_y.", json!({"x":coordinate(),"y":coordinate(),"to_x":coordinate(),"to_y":coordinate()}), &["x","y","to_x","to_y"]),
                 function("scroll", "Scroll at the specified location; positive moves down or right.", json!({"x":coordinate(),"y":coordinate(),"dx":{"type":"integer","minimum":-12,"maximum":12},"dy":{"type":"integer","minimum":-12,"maximum":12}}), &["x","y","dx","dy"]),
                 function("key", "Press a navigation or editing key combination, such as Tab, Shift+Tab, Escape, Enter, Backspace, Cmd+A or Cmd+Z.", json!({"combo":{"type":"string"}}), &["combo"]),
+                function("ground_click", "Hand off a single click requested by the user when you cannot confidently locate the described control. Never invent a target.", json!({"target":{"type":"string"}}), &["target"]),
                 function("point", "Point within the latest screenshot using its normalized 0–1000 coordinate system (top-left origin). Never clicks.", json!({
                     "x":{"type":"integer","minimum":0,"maximum":1000},
                     "y":{"type":"integer","minimum":0,"maximum":1000},
@@ -80,6 +81,7 @@ pub enum Tool {
     OpenApp(String),
     OpenUrl(String),
     Input(Input),
+    GroundClick(String),
     Point { x: u16, y: u16, label: String },
 }
 
@@ -148,6 +150,7 @@ fn tool(name: &str, args: &str) -> Option<Tool> {
         }
         ("open_app", 1) => return Some(Tool::OpenApp(text("name", 100)?)),
         ("open_url", 1) => return Some(Tool::OpenUrl(text("url", 480)?)),
+        ("ground_click", 1) => return Some(Tool::GroundClick(text("target", 120)?)),
         ("point", 3) => {
             return Some(Tool::Point {
                 x: coord("x")?,
@@ -376,7 +379,7 @@ mod tests {
     #[test]
     fn voice_session_has_scoped_tools_and_requires_explicit_response_creation() {
         let settings: Value = serde_json::from_str(&configure()).unwrap();
-        assert_eq!(settings["session"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(settings["session"]["tools"].as_array().unwrap().len(), 12);
         assert_eq!(
             settings["session"]["audio"]["input"]["format"]["rate"],
             24_000

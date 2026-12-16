@@ -43,6 +43,7 @@ pub(super) struct Frame {
     pub jpeg: Vec<u8>,
     pub display: u32,
     pub bounds: DisplayBounds,
+    pub dimensions: (u32, u32),
 }
 
 type CaptureResult = Result<Frame, &'static str>;
@@ -296,6 +297,7 @@ fn encode(
         jpeg,
         display,
         bounds,
+        dimensions: (width as u32, height as u32),
     })
 }
 

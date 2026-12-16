@@ -58,6 +58,22 @@ impl Transport {
         budget: &Budget,
         abort: watch::Receiver<bool>,
     ) -> Result<Reply, Error> {
+        let body = self.send_raw(provider, key, body, budget, abort)?;
+        match provider {
+            Provider::Jev => protocol::jev(body.as_slice()),
+            Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
+            Provider::LunaFixture => Err(Error::Unavailable),
+        }
+    }
+
+    pub(crate) fn send_raw(
+        &self,
+        provider: Provider,
+        key: &[u8],
+        body: &[u8],
+        budget: &Budget,
+        abort: watch::Receiver<bool>,
+    ) -> Result<Vec<u8>, Error> {
         check(budget)?;
         let key = std::str::from_utf8(key).map_err(|_| Error::CredentialUnavailable)?;
         if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
@@ -97,11 +113,7 @@ impl Transport {
             read_response(provider, request),
         ))?;
         check(budget)?;
-        match provider {
-            Provider::Jev => protocol::jev(body.as_slice()),
-            Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
-            Provider::LunaFixture => Err(Error::Unavailable),
-        }
+        Ok(body)
     }
 }
 

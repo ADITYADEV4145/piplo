@@ -26,9 +26,9 @@ use objc2_foundation::{
 };
 use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
-    Credentials, Keychain, Provider,
+    Credentials, Keychain, Provider, grounding,
     ledger::{Caps, Ledger, Rate, Reservation, Unit, Usage},
-    realtime::{self, Approval, Event, Tool},
+    realtime::{self, Approval, Event, Input, Pointer, Tool},
 };
 use std::{
     cell::RefCell,
@@ -43,6 +43,7 @@ use std::{
 const FRAME: usize = realtime::SAMPLE_RATE as usize / 25;
 const REPLY_HOLD: u64 = 80_000_000;
 const MIC_HOLD: u64 = 15_000_000;
+const GROUND_HOLD: u64 = 12_000_000;
 const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
 const DISCLOSURE: &str = "Start sends audio and the display under your pointer to OpenAI.";
@@ -211,6 +212,8 @@ struct Run {
     mic_budget: Reservation,
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Effect>>,
+    ground_request: Option<(String, u64)>,
+    ground_job: Option<(grounding::Job, u64, Reservation)>,
     readback: Option<Pending>,
     screen: Option<Screen>,
     last_frame: Option<Seen>,
@@ -246,6 +249,8 @@ struct Seen {
     observed: Instant,
     display: u32,
     bounds: DisplayBounds,
+    jpeg: Vec<u8>,
+    dimensions: (u32, u32),
 }
 
 fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str> {
@@ -321,6 +326,8 @@ impl Run {
             mic_budget,
             reply_budget: None,
             approval: None,
+            ground_request: None,
+            ground_job: None,
             readback: None,
             screen: None,
             last_frame: None,
@@ -403,6 +410,8 @@ impl Run {
                     }
                     self.user.clear();
                     self.request = None;
+                    self.ground_request = None;
+                    self.ground_job = None;
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
                 Event::UserDelta(text) => {
@@ -496,6 +505,7 @@ impl Run {
             panel.reply.setStringValue(&ns_string("Piplo: …"));
             self.socket.send(realtime::respond());
         }
+        self.ground_tick(panel, now);
         if let Some(status) = self.readback.as_ref().and_then(Pending::result) {
             panel.status.setStringValue(&ns_string(status));
             self.readback = None;
@@ -579,6 +589,16 @@ impl Run {
                     return self.confirm(panel, now, Effect::Input(Box::new(input)), &label);
                 }
                 return self.dispatch(panel, now, Effect::Input(Box::new(input)));
+            }
+            Some(Tool::GroundClick(target)) => {
+                let Some(frame) = frame else {
+                    return "No fresh matching screen frame for grounding.";
+                };
+                self.ground_request = Some((target, frame.fingerprint));
+                panel
+                    .status
+                    .setStringValue(&ns_string("Finding the control on the shared display…"));
+                return "Queued one coordinate lookup, not an execution or success.";
             }
             Some(Tool::Point { x, y, label }) => {
                 let Some(location) = frame.and_then(|frame| frame.bounds.point((x, y))) else {
@@ -674,10 +694,76 @@ impl Run {
         }
     }
 
+    fn ground_tick(&mut self, panel: &ViewState, now: Instant) {
+        if !self.socket.at_turn(self.turn) {
+            self.ground_request = None;
+            self.ground_job = None;
+            return;
+        }
+        if let Some((job, fingerprint, _)) = &self.ground_job {
+            let valid = self.last_frame.as_ref().is_some_and(|frame| {
+                frame.fingerprint == *fingerprint
+                    && now.duration_since(frame.observed) < Duration::from_secs(3)
+            });
+            if !valid {
+                self.ground_job = None;
+                panel
+                    .status
+                    .setStringValue(&ns_string("The screen changed during grounding. No click."));
+            } else if let Some(result) = job.poll() {
+                self.ground_job = None;
+                match result {
+                    Ok((x, y)) => {
+                        self.propose(
+                            panel,
+                            now,
+                            Some(Tool::Input(Input::Pointer(Pointer::Click, x, y))),
+                        );
+                    }
+                    Err(_) => panel.status.setStringValue(&ns_string(
+                        "Could not safely locate the control. No click.",
+                    )),
+                }
+            }
+        }
+        if self.replying || self.ground_job.is_some() {
+            return;
+        }
+        let Some((target, fingerprint)) = self.ground_request.take() else {
+            return;
+        };
+        let Some(frame) = self.last_frame.as_ref().filter(|frame| {
+            frame.fingerprint == fingerprint
+                && now.duration_since(frame.observed) < Duration::from_secs(3)
+        }) else {
+            panel
+                .status
+                .setStringValue(&ns_string("The screen changed before grounding. No click."));
+            return;
+        };
+        let Ok(mut budget) = cloud_hold(&self.ledger, GROUND_HOLD) else {
+            panel.status.setStringValue(&ns_string(
+                "Not enough local cloud budget for grounding. No click.",
+            ));
+            return;
+        };
+        match grounding::Job::start(&target, &frame.jpeg, frame.dimensions) {
+            Ok(job) => {
+                budget.mark_sent();
+                self.ground_job = Some((job, fingerprint, budget));
+            }
+            Err(_) => panel
+                .status
+                .setStringValue(&ns_string("Could not start grounding. No click.")),
+        }
+    }
+
     fn stop_screen(&mut self, panel: &ViewState) {
         self.screen = None;
         self.point = None;
         self.approval = None;
+        self.ground_request = None;
+        self.ground_job = None;
         if let Some(frame) = self.last_frame.take() {
             self.socket.send(&realtime::delete_item(&frame.id));
         }
@@ -716,6 +802,8 @@ impl Run {
                 observed: now,
                 display: frame.display,
                 bounds: frame.bounds,
+                jpeg: frame.jpeg,
+                dimensions: frame.dimensions,
             }) {
                 self.socket.send(&realtime::delete_item(&previous.id));
             }
