@@ -1,5 +1,6 @@
 pub mod ledger;
 mod protocol;
+pub mod realtime;
 mod session;
 mod sqlite;
 mod transport;
