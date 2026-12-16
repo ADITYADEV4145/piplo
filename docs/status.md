@@ -1,5 +1,17 @@
 # Phase status
 
+## P03 — Verified actions and safe recovery
+
+**Implemented:** `piplo-actions` and `piplo-policy`, a permission-free AppKit action fixture, separate one-shot approval for filter and document opening, semantic identity after row reorder, readback-based verification, bounded retry, and guarded filter undo. The first action adapter can mutate only the isolated fixture. The main companion's Guide remains read-only, and no coordinate clicks, keyboard injection, external app actions, or real account integrations were added.
+
+**Local gates:** Linux 6.8.0 x86_64 and Rust 1.94.1. All 25 baseline cases passed before edits. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (36 tests), `cargo build --workspace --release --locked`, `git diff --check` and `MACOSX_DEPLOYMENT_TARGET=14.0 cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings` passed. Fault fixtures cover cancel before and after final admission, policy rechecks, duplicate dispatch/readback, delayed and absent acknowledgment, changed focus, revoked authority, takeover, lying success, wrong document identity and guarded undo.
+
+**Native CI:** See the phase commit checks for Apple Silicon `macos-15` compile, tests and linked release build. Cross-target local Clippy is compile-time evidence only.
+
+**Pending on a real Mac:** window launch, approval and actual UI state, in-flight Stop and takeover, focus loss and sleep, ambiguity handling, undo, the 30-run seeded native fixture journey and native timings. The UI was not visually verified. See the [P03 Mac checklist](p03-mac-verification.md) for commands and measurement boundaries.
+
+**Next entry point:** P04 — Streaming voice and mid-task corrections. Route spoken Stop to the same independent cancellation authority; keep typed/voice requests ineligible to bypass one-shot approval.
+
 ## P02 — Live desktop perception and Guide mode
 
 **Implemented:** a portable `piplo-perception` crate; read-only scoped AX observations off the UI thread; one click-through live outline that follows fresh matches; an isolated native report fixture with reorder, rename, duplicate, secure input, and transient dialog; and optional ScreenCaptureKit region inspection. Ask remains permission-free. Accessibility and Screen Recording are requested independently and on demand. Optional capture requires macOS 14.2+ to explicitly exclude child windows; AX Guide remains available on macOS 14.0+.

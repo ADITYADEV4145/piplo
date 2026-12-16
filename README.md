@@ -20,6 +20,16 @@ cargo run -p piplo-desktop -- --guide-fixture
 
 Grant Accessibility when you first choose Guide, then refocus the fixture and choose Guide again. **Reorder** should move the outline; **Rename** should clear it. Guide does not click or type. Optional **Diagnostics → Inspect outlined region** asks for Screen Recording and samples just the selected window on macOS 14.2 or later; visual capture is not needed to follow accessible labels. See the [P02 verification checklist](docs/p02-mac-verification.md).
 
+## Try the verified action fixture
+
+On Apple Silicon, try P03's isolated action window:
+
+```sh
+cargo run --locked -p piplo-desktop -- --action-fixture
+```
+
+Type `Filter reports to December and open the latest draft`. Approve the filter, then approve the proposed draft. The fixture reorders its rows and verifies document **#12** from the resulting view. Use **Toggle tie** before a request to test ambiguity, or **Stop** / Escape to revoke the pending step. No other app is changed. See the [P03 Mac checklist](docs/p03-mac-verification.md).
+
 ## Try the offline demo
 
 ```sh
