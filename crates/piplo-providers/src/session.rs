@@ -238,6 +238,32 @@ impl<C: Credentials> Client<C> {
         )
     }
 
+    /// Replays a labeled wire response through the same admission and accounting path.
+    /// Does not look up credentials or access the transport.
+    pub fn replay_fixture(
+        &self,
+        preview: Preview,
+        day: u64,
+        task: u64,
+        caps: Caps,
+        response: &[u8],
+    ) -> Result<Decision, RequestError> {
+        if response.len() > 256 * 1024 {
+            return Err(Error::InvalidResponse.into());
+        }
+        self.call_with(
+            preview,
+            day,
+            task,
+            caps,
+            Duration::from_secs(1),
+            |provider, _, budget| match provider {
+                Provider::Jev => crate::protocol::jev(response),
+                Provider::OpenAi => crate::protocol::openai(response, || check(budget)),
+            },
+        )
+    }
+
     fn call_with(
         &self,
         preview: Preview,
