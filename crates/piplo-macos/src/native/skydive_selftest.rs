@@ -1,5 +1,6 @@
+use super::realtime;
 use super::{Event, FRAME, Ledger, MIC_HOLD, REPLY_HOLD, Reservation, Socket, Usage, cloud_hold};
-use super::{realtime, voice_io};
+use crate::native::voice_io;
 use objc2_avf_audio::AVSpeechUtterance;
 use objc2_foundation::{NSDate, NSRunLoop};
 use std::time::{Duration, Instant};
