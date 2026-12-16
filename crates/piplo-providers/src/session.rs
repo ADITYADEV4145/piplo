@@ -57,6 +57,29 @@ impl From<Error> for RequestError {
     }
 }
 
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Provider(Error::HttpStatus {
+                provider,
+                status: 401,
+            }) => {
+                write!(f, "{} rejected the API key (401)", provider.name())
+            }
+            Self::Provider(Error::HttpStatus {
+                provider,
+                status: 429,
+            }) => {
+                write!(f, "{} rate limited the request (429)", provider.name())
+            }
+            Self::Provider(Error::HttpStatus { provider, status }) => {
+                write!(f, "{} returned HTTP {status}", provider.name())
+            }
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
+
 impl From<BudgetError> for RequestError {
     fn from(error: BudgetError) -> Self {
         Self::Budget(error)
@@ -323,10 +346,11 @@ impl<C: Credentials> Client<C> {
                 check(&budget)?;
                 Ok(preview.fields.decision(&reply.choice?)?)
             }
-            Err(Error::CredentialUnavailable) => {
-                reservation.release_unsent();
-                Err(Error::CredentialUnavailable.into())
+            Err(error @ (Error::CredentialUnavailable | Error::HttpStatus { status: 401, .. })) => {
+                reservation.release_without_charge()?;
+                Err(error.into())
             }
+            Err(error @ Error::HttpStatus { .. }) => Err(error.into()),
             Err(error) => {
                 check(&budget)?;
                 Err(error.into())
@@ -385,6 +409,64 @@ mod tests {
             )),
             Err(Error::Canceled.into())
         );
+        assert_eq!(
+            ledger.day(1, Unit::MicroCredit).unwrap(),
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn jev_unauthorized_response_is_prompt_and_releases_the_durable_reservation() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let session = Session::default();
+        session.set_context(Profile::Hybrid, SCOPE);
+        let preview = session.preview(Provider::Jev, fields(), false).unwrap();
+        let ledger = Ledger::open(std::path::Path::new(":memory:")).unwrap();
+        let client = Client::new(crate::Keychain, ledger.clone());
+        let (finished, keep_open) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"code\":-1,\"message\":\"Invalid API key.\"}").unwrap();
+                keep_open.recv_timeout(Duration::from_secs(3)).unwrap();
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let result = client.call_with(preview, 1, 1, CAPS, TIMEOUT, |provider, _, _, abort| {
+                runtime.block_on(crate::transport::abortable(
+                    abort,
+                    TIMEOUT,
+                    crate::transport::read_response(provider, http.post(url)),
+                ))?;
+                panic!("401 must reject before reading a complete body");
+            });
+            finished.send(()).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                error,
+                Error::HttpStatus {
+                    provider: Provider::Jev,
+                    status: 401
+                }
+                .into()
+            );
+            assert_eq!(error.to_string(), "Jev rejected the API key (401)");
+        });
         assert_eq!(
             ledger.day(1, Unit::MicroCredit).unwrap(),
             Default::default()

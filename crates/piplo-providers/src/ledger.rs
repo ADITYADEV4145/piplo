@@ -219,8 +219,8 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    pub(crate) fn release_unsent(mut self) {
-        self.sent = false;
+    pub(crate) fn release_without_charge(mut self) -> Result<(), BudgetError> {
+        self.settle(Some(0))
     }
 
     pub fn mark_sent(&mut self) {

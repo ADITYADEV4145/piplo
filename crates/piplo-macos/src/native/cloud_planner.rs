@@ -172,7 +172,7 @@ impl CloudPlanner {
         self.pending = None;
         let (decision, ledger, day, unit) = match result {
             Ok(result) => result,
-            Err(error) => return Some(format!("Provider request failed: {error:?}; no fallback.")),
+            Err(error) => return Some(format!("Provider request failed: {error}; no fallback.")),
         };
         let budget = Budget {
             deadline: Instant::now() + Duration::from_secs(15),

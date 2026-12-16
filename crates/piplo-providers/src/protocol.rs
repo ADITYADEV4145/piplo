@@ -16,6 +16,14 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Jev => "Jev",
+            Self::OpenAi => "OpenAI",
+            Self::LunaFixture => "Luna Decisions fixture",
+        }
+    }
+
     pub fn destination(self) -> &'static str {
         match self {
             Self::Jev => "https://thejevai.com/v1/systemone",

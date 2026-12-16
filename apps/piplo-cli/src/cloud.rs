@@ -267,7 +267,7 @@ fn interactive(
                             }
                         }
                         Err(error) => {
-                            writeln!(output, "Provider request failed: {error:?}; no fallback.")?
+                            writeln!(output, "Provider request failed: {error}; no fallback.")?
                         }
                     }
                     spend(output, &ledger, today())?;

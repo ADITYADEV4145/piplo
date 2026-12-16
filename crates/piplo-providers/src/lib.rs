@@ -15,7 +15,7 @@ pub enum Error {
     Truncated,
     Deadline,
     Canceled,
-    RateLimited,
+    HttpStatus { provider: Provider, status: u16 },
     CredentialUnavailable,
     Unavailable,
 }

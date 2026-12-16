@@ -91,7 +91,11 @@ impl Transport {
             .header("authorization", authorization)
             .header("content-type", "application/json")
             .body(body.to_vec());
-        let body = runtime.block_on(abortable(abort, remaining, read_response(request)))?;
+        let body = runtime.block_on(abortable(
+            abort,
+            remaining,
+            read_response(provider, request),
+        ))?;
         check(budget)?;
         match provider {
             Provider::Jev => protocol::jev(body.as_slice()),
@@ -101,7 +105,7 @@ impl Transport {
     }
 }
 
-async fn abortable<T>(
+pub(crate) async fn abortable<T>(
     mut abort: watch::Receiver<bool>,
     remaining: Duration,
     request: impl Future<Output = Result<T, Error>>,
@@ -113,9 +117,12 @@ async fn abortable<T>(
     }
 }
 
-async fn read_response(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
+pub(crate) async fn read_response(
+    provider: Provider,
+    request: reqwest::RequestBuilder,
+) -> Result<Vec<u8>, Error> {
     let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
-    check_status(response.status().as_u16())?;
+    check_status(provider, response.status().as_u16())?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Truncated)? {
         if bytes.len().saturating_add(chunk.len()) > 256 * 1024 {
@@ -126,11 +133,10 @@ async fn read_response(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Erro
     Ok(bytes)
 }
 
-fn check_status(status: u16) -> Result<(), Error> {
+fn check_status(provider: Provider, status: u16) -> Result<(), Error> {
     match status {
         200 => Ok(()),
-        429 => Err(Error::RateLimited),
-        _ => Err(Error::Unavailable),
+        _ => Err(Error::HttpStatus { provider, status }),
     }
 }
 
@@ -176,7 +182,7 @@ mod tests {
             runtime.block_on(abortable(
                 abort,
                 Duration::from_secs(5),
-                read_response(client.get(url))
+                read_response(Provider::Jev, client.get(url))
             )),
             Err(Error::Canceled)
         );
@@ -185,10 +191,16 @@ mod tests {
 
     #[test]
     fn status_errors_are_classified_without_provider_bodies() {
-        assert_eq!(check_status(429), Err(Error::RateLimited));
-        assert_eq!(check_status(307), Err(Error::Unavailable));
-        assert_eq!(check_status(401), Err(Error::Unavailable));
-        assert_eq!(check_status(200), Ok(()));
+        for status in [307, 401, 429, 502] {
+            assert_eq!(
+                check_status(Provider::Jev, status),
+                Err(Error::HttpStatus {
+                    provider: Provider::Jev,
+                    status
+                })
+            );
+        }
+        assert_eq!(check_status(Provider::Jev, 200), Ok(()));
     }
 
     #[test]
