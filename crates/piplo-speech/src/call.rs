@@ -63,6 +63,11 @@ impl<T> Call<T> {
         keep
     }
 
+    pub fn begin_input(&mut self, now: Instant) -> (u64, bool) {
+        let id = self.onset.wrapping_add(1).max(1);
+        (id, self.onset(id, now))
+    }
+
     pub fn reply(&mut self, id: u64, text: &str, now: Instant) -> Reply<T> {
         if id == 0 || id != self.onset || self.expired(now) {
             return Reply::Ignore;
@@ -88,6 +93,19 @@ impl<T> Call<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_input_ids_keep_approval_one_shot_across_input_modes() {
+        let now = Instant::now();
+        let mut call = Call::new(now, Duration::from_secs(60));
+        let (voice, _) = call.begin_input(now);
+        call.offer("Safari", now);
+        let (typed, keep) = call.begin_input(now);
+        assert!(keep);
+        assert_eq!(call.reply(voice, "yes", now), Reply::Ignore);
+        assert_eq!(call.reply(typed, "yes", now), Reply::Approve("Safari"));
+        assert_eq!(call.reply(typed, "yes", now), Reply::Ignore);
+    }
 
     #[test]
     fn barge_in_stops_reply_before_invalidating_work_and_accepting_a_new_turn() {

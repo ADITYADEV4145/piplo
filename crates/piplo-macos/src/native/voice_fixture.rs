@@ -366,6 +366,7 @@ struct State {
     profile: Retained<NSTextField>,
     call_idle: Option<Duration>,
     call: Option<Call<Approval>>,
+    voice_turn: Option<u64>,
     speech: Option<Retained<AVSpeechSynthesizer>>,
     voice_io: Option<VoiceIo>,
     desktop_readback: Option<desktop_call::Pending>,
@@ -457,6 +458,7 @@ impl State {
     fn stop(&mut self) {
         self.desktop_readback = None;
         self.call = None;
+        self.voice_turn = None;
         self.silence();
         if let Some(capture) = &self.capture {
             capture.signal.store(STOP, Ordering::Release);
@@ -539,6 +541,7 @@ impl State {
         }
         let shared = Arc::new(CaptureState::default());
         self.onset = 0;
+        self.voice_turn = None;
         self.capture = Some(shared.clone());
         let call = self.call.is_some();
         let voice = if call {
@@ -580,17 +583,13 @@ impl State {
     }
 
     fn toggle_call(&mut self) {
-        if self.call.is_some() {
+        if self.capture.is_some() {
             self.stop();
             self.message("Call ended.");
-        } else if self.capture.is_none()
-            && let Some(idle) = self.call_idle
-        {
-            self.call = Some(Call::new(Instant::now(), idle));
+        } else if let Some(idle) = self.call_idle {
+            self.call
+                .get_or_insert_with(|| Call::new(Instant::now(), idle));
             self.start(true);
-            if self.capture.is_none() {
-                self.call = None;
-            }
         }
     }
 
@@ -699,8 +698,8 @@ impl State {
         }
     }
 
-    fn committed(&mut self, id: u64, text: &str, at: Instant) {
-        if self.call.is_some() {
+    fn committed(&mut self, id: u64, text: &str, at: Option<Instant>) {
+        if self.call.is_some() && at.is_some() {
             eprintln!("Call: heard {text:?}");
         }
         let now = Instant::now();
@@ -736,7 +735,7 @@ impl State {
                             }
                         }
                     }
-                    Approval::Plan(plan) => self.held = Some((plan, now, Some(at))),
+                    Approval::Plan(plan) => self.held = Some((plan, now, at)),
                     Approval::Send => {
                         let status = self.cloud.send();
                         self.message(status);
@@ -757,7 +756,7 @@ impl State {
                         };
                         if let Some((text, receipt)) = command {
                             if let Outcome::Planned(plan) = self.turn.submit(text, now) {
-                                self.held = Some((plan, now, Some(at)));
+                                self.held = Some((plan, now, at));
                                 self.cloud_receipt = receipt;
                             }
                         } else {
@@ -769,9 +768,9 @@ impl State {
             }
             Some(Reply::Request) => {
                 self.turn.interrupt();
-                self.submit(text, Some(at));
+                self.submit(text, at);
             }
-            None => self.submit(text, Some(at)),
+            None => self.submit(text, at),
         }
     }
 
@@ -885,7 +884,11 @@ impl State {
                 {
                     self.transcript
                         .setStringValue(&ns(&format!("Heard: {text}")));
-                    self.committed(id, &text, at);
+                    if self.call.is_none() {
+                        self.committed(id, &text, Some(at));
+                    } else if let Some(turn) = self.voice_turn.take() {
+                        self.committed(turn, &text, Some(at));
+                    }
                 }
             }
             if shared.closed.load(Ordering::Acquire) && Arc::strong_count(&shared) == 2 {
@@ -994,11 +997,42 @@ impl State {
 
     fn begin_turn(&mut self, id: u64) {
         self.onset = id;
-        self.desktop_readback = None;
-        let keep_approval = self
+        let input = self
             .call
             .as_mut()
-            .is_some_and(|call| call.onset(id, Instant::now()));
+            .map(|call| call.begin_input(Instant::now()));
+        self.voice_turn = input.map(|(id, _)| id);
+        self.interrupt_turn(input.is_some_and(|(_, keep)| keep));
+    }
+
+    fn submit_typed(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.call_idle.is_none() {
+            self.submit(text, None);
+            return;
+        }
+        if text.trim().eq_ignore_ascii_case("stop") {
+            self.stop();
+            return;
+        }
+        if self.audio_changed() {
+            self.message("Microphone turn changed. Submit again or press Stop.");
+            return;
+        }
+        let now = Instant::now();
+        let idle = self.call_idle.expect("Call mode");
+        let call = self.call.get_or_insert_with(|| Call::new(now, idle));
+        let (id, keep) = call.begin_input(now);
+        self.voice_turn = None;
+        self.silence();
+        self.interrupt_turn(keep);
+        self.committed(id, text, None);
+    }
+
+    fn interrupt_turn(&mut self, keep_approval: bool) {
+        self.desktop_readback = None;
         self.cloud_receipt = None;
         self.held = None;
         if !keep_approval {
@@ -1129,7 +1163,7 @@ define_class!(
             let mut s = self.ivars().borrow_mut();
             let text = s.field.stringValue().to_string();
             s.field.setStringValue(&ns(""));
-            s.submit(&text, None);
+            s.submit_typed(&text);
         }
         #[unsafe(method(delay:))]
         fn delay(&self, _: &AnyObject) {
@@ -1182,10 +1216,12 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
         let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
         window.setContentView(Some(&root));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), at(15., 211., 490., 25.));
-        field.setPlaceholderString(Some(&ns("Open the December report")));
-        if call_idle.is_none() {
-            root.addSubview(&field);
-        }
+        field.setPlaceholderString(Some(&ns(if call_idle.is_some() {
+            "Open Safari · type Yes to confirm"
+        } else {
+            "Open the December report"
+        })));
+        root.addSubview(&field);
         let label = |text: &str, y| {
             let view = NSTextField::labelWithString(&ns(text), mtm);
             view.setFrame(at(15., y, 490., 24.));
@@ -1196,7 +1232,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
         let transcript = label("", 145.);
         let status = label(
             if call_idle.is_some() {
-                "Set PIPLO_MOONSHINE_DIR for offline speech recognition."
+                "Type a command, or start the microphone for voice."
             } else {
                 "Type a command; set PIPLO_MOONSHINE_DIR for voice."
             },
@@ -1207,7 +1243,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
         let profile = label("Offline · destination: none", 335.);
         indicator.setFrame(at(15., 235., 490., 24.));
         transcript.setFrame(at(15., 207., 490., 24.));
-        field.setFrame(at(15., 270., 490., 25.));
+        field.setFrame(at(15., 270., 411., 25.));
         let report = label("No report opened", 87.);
         window.center();
         window.makeKeyAndOrderFront(None);
@@ -1258,6 +1294,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             profile,
             call_idle,
             call: None,
+            voice_turn: None,
             // SAFETY: Create, use, and release the synthesizer on the main thread.
             speech: call_idle.map(|_| unsafe { AVSpeechSynthesizer::new() }),
             voice_io: None,
@@ -1325,6 +1362,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
                 state.mic_badge("Piplo Call");
             }
             for (title, pos, action) in [
+                ("Send", at(429., 266., 78., 32.), sel!(typed:)),
                 ("Session mic", at(134., 44., 115., 32.), sel!(listen:)),
                 ("End mic", at(256., 44., 115., 32.), sel!(end:)),
                 ("Stop / Esc", at(378., 44., 115., 32.), sel!(stop:)),
