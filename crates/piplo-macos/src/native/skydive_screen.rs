@@ -282,7 +282,7 @@ impl Point {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setIgnoresMouseEvents(true);
-        window.setLevel(unsafe { NSFloatingWindowLevel } + 1);
+        window.setLevel(NSFloatingWindowLevel + 1);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
