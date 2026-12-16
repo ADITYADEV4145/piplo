@@ -39,6 +39,7 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Frame {
+    pub requested: Instant,
     pub fingerprint: u64,
     pub jpeg: Vec<u8>,
     pub display: u32,
@@ -95,6 +96,7 @@ impl Screen {
             self.next = now + DELAY;
             request(Arc::new(Work {
                 id: cursor_display(),
+                requested: now,
                 canceled: self.canceled.clone(),
                 sender,
             }));
@@ -140,6 +142,7 @@ impl Drop for Screen {
 
 struct Work {
     id: u32,
+    requested: Instant,
     canceled: Arc<AtomicBool>,
     sender: SyncSender<CaptureResult>,
 }
@@ -223,7 +226,7 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
                 .as_ref()
                 .filter(|_| error.is_null())
                 .ok_or("The main display returned no frame.")
-                .and_then(|sample| encode(sample, width, height, job.id, bounds));
+                .and_then(|sample| encode(sample, width, height, job.id, bounds, job.requested));
             job.emit(result);
         });
         SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
@@ -240,6 +243,7 @@ fn encode(
     height: usize,
     display: u32,
     bounds: DisplayBounds,
+    requested: Instant,
 ) -> CaptureResult {
     let bad = "Unsupported or protected screen frame.";
     // SAFETY: The sample remains live for the entire callback and no native pointer escapes.
@@ -293,6 +297,7 @@ fn encode(
         .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
         .map_err(|_| bad)?;
     Ok(Frame {
+        requested,
         fingerprint: hash.finish(),
         jpeg,
         display,

@@ -44,6 +44,7 @@ const FRAME: usize = realtime::AUDIO_FRAME;
 const REPLY_HOLD: u64 = 60_000_000;
 const MIC_HOLD: u64 = 30_000_000;
 const GROUND_HOLD: u64 = 12_000_000;
+const INPUT_SENT: &str = "Sent desktop input. The resulting effect is not verified.";
 const MIC_LEASE: Duration = Duration::from_secs(300);
 const READY: &str = "Microphone off";
 const DISCLOSURE: &str = "Start sends audio and the display under your pointer to OpenAI.";
@@ -219,8 +220,7 @@ struct Run {
     mic_budget: Reservation,
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Effect>>,
-    ground_request: Option<(String, u64)>,
-    ground_job: Option<(grounding::Job, u64, Reservation)>,
+    grounding: Option<Grounding>,
     readback: Option<Pending>,
     screen: Option<Screen>,
     last_frame: Option<Seen>,
@@ -255,6 +255,7 @@ enum Effect {
 }
 
 struct Seen {
+    requested: Instant,
     fingerprint: u64,
     id: String,
     observed: Instant,
@@ -262,6 +263,25 @@ struct Seen {
     bounds: DisplayBounds,
     jpeg: Vec<u8>,
     dimensions: (u32, u32),
+}
+
+enum Grounding {
+    Start {
+        target: String,
+        fingerprint: u64,
+    },
+    Running {
+        target: String,
+        fingerprint: u64,
+        job: grounding::Job,
+        _budget: Reservation,
+    },
+    AfterClick {
+        target: String,
+        display: u32,
+        after: Instant,
+        continuation: grounding::Continuation,
+    },
 }
 
 fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str> {
@@ -337,8 +357,7 @@ impl Run {
             mic_budget,
             reply_budget: None,
             approval: None,
-            ground_request: None,
-            ground_job: None,
+            grounding: None,
             readback: None,
             screen: None,
             last_frame: None,
@@ -428,8 +447,7 @@ impl Run {
                     self.request_started = false;
                     self.active_request = None;
                     self.waiting_tool = None;
-                    self.ground_request = None;
-                    self.ground_job = None;
+                    self.grounding = None;
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
                 Event::Committed(id)
@@ -629,8 +647,7 @@ impl Run {
         self.request_queued = false;
         self.active_request = None;
         self.waiting_tool = None;
-        self.ground_request = None;
-        self.ground_job = None;
+        self.grounding = None;
         self.interrupted = self.replying;
         if self.ready {
             self.socket.send(realtime::clear_audio());
@@ -684,11 +701,14 @@ impl Run {
                 let Some(frame) = frame else {
                     return "No fresh matching screen frame for grounding.";
                 };
-                self.ground_request = Some((target, frame.fingerprint));
+                self.grounding = Some(Grounding::Start {
+                    target,
+                    fingerprint: frame.fingerprint,
+                });
                 panel
                     .status
                     .setStringValue(&ns_string("Finding the control on the shared display…"));
-                return "Queued one coordinate lookup, not an execution or success.";
+                return "Queued a bounded click lookup, not an execution or success.";
             }
             Some(Tool::Point { x, y, label }) => {
                 let Some(location) = frame.and_then(|frame| frame.bounds.point((x, y))) else {
@@ -758,7 +778,7 @@ impl Run {
                 match input.dispatch(fresh, current) {
                     Ok(()) => {
                         self.point = visual;
-                        "Sent desktop input. The resulting effect is not verified."
+                        INPUT_SENT
                     }
                     Err(error) => error,
                 }
@@ -786,50 +806,118 @@ impl Run {
 
     fn ground_tick(&mut self, panel: &ViewState, now: Instant) {
         if !self.socket.at_turn(self.turn) {
-            self.ground_request = None;
-            self.ground_job = None;
+            self.grounding = None;
             return;
         }
-        if let Some((job, fingerprint, _)) = &self.ground_job {
-            let valid = self.last_frame.as_ref().is_some_and(|frame| {
-                frame.fingerprint == *fingerprint
-                    && now.duration_since(frame.observed) < Duration::from_secs(3)
-            });
-            if !valid {
-                self.ground_job = None;
-                panel
-                    .status
-                    .setStringValue(&ns_string("The screen changed during grounding. No click."));
-            } else if let Some(result) = job.poll() {
-                self.ground_job = None;
-                match result {
-                    Ok((x, y)) => {
-                        self.propose(
+        let Some(state) = self.grounding.take() else {
+            return;
+        };
+        let (target, frame, continuation) = match state {
+            Grounding::Start {
+                target,
+                fingerprint,
+            } => {
+                if self.replying {
+                    self.grounding = Some(Grounding::Start {
+                        target,
+                        fingerprint,
+                    });
+                    return;
+                }
+                let Some(frame) = self.last_frame.as_ref().filter(|frame| {
+                    frame.fingerprint == fingerprint
+                        && now.duration_since(frame.observed) < Duration::from_secs(3)
+                }) else {
+                    panel.status.setStringValue(&ns_string(
+                        "The screen changed before grounding. No click.",
+                    ));
+                    return;
+                };
+                (target, frame, None)
+            }
+            Grounding::Running {
+                target,
+                fingerprint,
+                job,
+                _budget,
+            } => {
+                let Some(frame) = self.last_frame.as_ref().filter(|frame| {
+                    frame.fingerprint == fingerprint
+                        && now.duration_since(frame.observed) < Duration::from_secs(3)
+                }) else {
+                    panel.status.setStringValue(&ns_string(
+                        "The screen changed during grounding. No further clicks.",
+                    ));
+                    return;
+                };
+                match job.poll() {
+                    None => {
+                        self.grounding = Some(Grounding::Running {
+                            target,
+                            fingerprint,
+                            job,
+                            _budget,
+                        })
+                    }
+                    Some(Ok(grounding::Step::Click { at: (x, y), next })) => {
+                        let display = frame.display;
+                        self.reply_frame = Some(fingerprint);
+                        if self.propose(
                             panel,
                             now,
                             Some(Tool::Input(Input::Pointer(Pointer::Click, x, y))),
-                        );
+                        ) == INPUT_SENT
+                        {
+                            self.grounding = Some(Grounding::AfterClick {
+                                target,
+                                display,
+                                after: Instant::now(),
+                                continuation: next,
+                            });
+                        }
                     }
-                    Err(_) => panel.status.setStringValue(&ns_string(
-                        "Could not safely locate the control. No click.",
+                    Some(Ok(grounding::Step::Done)) => panel.status.setStringValue(&ns_string(
+                        "Grounding ended after reviewing the screen. The effect is not verified.",
                     )),
+                    Some(Err(_)) => panel
+                        .status
+                        .setStringValue(&ns_string("Grounding stopped safely. No further clicks.")),
                 }
+                return;
             }
-        }
-        if self.replying || self.ground_job.is_some() {
-            return;
-        }
-        let Some((target, fingerprint)) = self.ground_request.take() else {
-            return;
-        };
-        let Some(frame) = self.last_frame.as_ref().filter(|frame| {
-            frame.fingerprint == fingerprint
-                && now.duration_since(frame.observed) < Duration::from_secs(3)
-        }) else {
-            panel
-                .status
-                .setStringValue(&ns_string("The screen changed before grounding. No click."));
-            return;
+            Grounding::AfterClick {
+                target,
+                display,
+                after,
+                continuation,
+            } => {
+                if now.duration_since(after) >= Duration::from_secs(5) {
+                    panel.status.setStringValue(&ns_string(
+                        "No fresh matching display after the click. No further clicks.",
+                    ));
+                    return;
+                }
+                let Some(frame) = self
+                    .last_frame
+                    .as_ref()
+                    .filter(|frame| frame.requested >= after)
+                else {
+                    self.grounding = Some(Grounding::AfterClick {
+                        target,
+                        display,
+                        after,
+                        continuation,
+                    });
+                    return;
+                };
+                if frame.display != display {
+                    panel.status.setStringValue(&ns_string(
+                        "The shared display changed. No further clicks.",
+                    ));
+                    return;
+                }
+                (target, frame, Some(continuation))
+            }
         };
         let Ok(mut budget) = cloud_hold(&self.ledger, GROUND_HOLD) else {
             panel.status.setStringValue(&ns_string(
@@ -837,10 +925,15 @@ impl Run {
             ));
             return;
         };
-        match grounding::Job::start(&target, &frame.jpeg, frame.dimensions) {
+        match grounding::Job::start(&target, &frame.jpeg, frame.dimensions, continuation) {
             Ok(job) => {
                 budget.mark_sent();
-                self.ground_job = Some((job, fingerprint, budget));
+                self.grounding = Some(Grounding::Running {
+                    target,
+                    fingerprint: frame.fingerprint,
+                    job,
+                    _budget: budget,
+                });
             }
             Err(_) => panel
                 .status
@@ -852,8 +945,7 @@ impl Run {
         self.screen = None;
         self.point = None;
         self.approval = None;
-        self.ground_request = None;
-        self.ground_job = None;
+        self.grounding = None;
         if let Some(frame) = self.last_frame.take() {
             self.socket.send(&realtime::delete_item(&frame.id));
         }
@@ -881,12 +973,14 @@ impl Run {
             && previous.fingerprint == frame.fingerprint
         {
             previous.observed = now;
+            previous.requested = frame.requested;
             return;
         }
         self.frame_id += 1;
         let id = format!("piplo_screen_{}", self.frame_id);
         if let Some(wire) = realtime::screen_image(&id, &frame.jpeg) {
             if let Some(previous) = self.last_frame.replace(Seen {
+                requested: frame.requested,
                 fingerprint: frame.fingerprint,
                 id,
                 observed: now,
