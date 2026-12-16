@@ -1,4 +1,4 @@
-use piplo_models::store::{QWEN, Store};
+use piplo_models::store::{QWEN, QWEN_TEXT, Store};
 use std::{env, ffi::OsStr, io, path::Path, process::ExitCode, time::Duration};
 
 fn main() -> ExitCode {
@@ -13,18 +13,22 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[&OsStr]) -> io::Result<()> {
+    let (manifest, args) = match args {
+        [flag, rest @ ..] if *flag == "--metadata" => (QWEN_TEXT, rest),
+        _ => (QWEN, args),
+    };
     match args {
         [command] if *command == "info" => {
             println!(
                 "Source: {}\nRevision: {}\nWeight license: {}\nRuntime: {}\nDownload: {} bytes\nRepair disk: {} bytes",
-                QWEN.source,
-                QWEN.revision,
-                QWEN.license,
-                QWEN.runtime,
-                QWEN.download_bytes(),
-                QWEN.repair_disk_bytes()
+                manifest.source,
+                manifest.revision,
+                manifest.license,
+                manifest.runtime,
+                manifest.download_bytes(),
+                manifest.repair_disk_bytes()
             );
-            for artifact in QWEN.files {
+            for artifact in manifest.files {
                 println!(
                     "{}  {}  {} bytes",
                     artifact.sha256, artifact.name, artifact.bytes
@@ -32,7 +36,7 @@ fn run(args: &[&OsStr]) -> io::Result<()> {
             }
         }
         [command, root] if *command == "install" || *command == "repair" => {
-            let store = Store::new(Path::new(root), QWEN);
+            let store = Store::new(Path::new(root), manifest);
             if *command == "install"
                 && let Ok(path) = store.active()
             {
@@ -49,7 +53,7 @@ fn run(args: &[&OsStr]) -> io::Result<()> {
                 |file, offset| {
                     let url = format!(
                         "{}/resolve/{}/{}?download=true",
-                        QWEN.source, QWEN.revision, file.name
+                        manifest.source, manifest.revision, file.name
                     );
                     let mut request = agent.get(&url).header("accept-encoding", "identity");
                     if offset > 0 {
@@ -73,23 +77,24 @@ fn run(args: &[&OsStr]) -> io::Result<()> {
             println!("Activated: {}", path.display());
         }
         [command, root, source] if *command == "import" => {
-            let path = Store::new(Path::new(root), QWEN).import(Path::new(source), progress())?;
+            let path =
+                Store::new(Path::new(root), manifest).import(Path::new(source), progress())?;
             println!("Activated: {}", path.display());
         }
         [command, root] if *command == "verify" => {
             println!(
                 "Verified: {}",
-                Store::new(Path::new(root), QWEN).active()?.display()
+                Store::new(Path::new(root), manifest).active()?.display()
             );
         }
         [command, root] if *command == "remove" => {
-            Store::new(Path::new(root), QWEN).remove()?;
+            Store::new(Path::new(root), manifest).remove()?;
             println!("Removed.");
         }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: piplo-model <info | install ROOT | repair ROOT | import ROOT DIRECTORY | verify ROOT | remove ROOT>",
+                "Usage: piplo-model [--metadata] <info | install ROOT | repair ROOT | import ROOT DIRECTORY | verify ROOT | remove ROOT>",
             ));
         }
     }

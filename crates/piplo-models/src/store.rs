@@ -60,6 +60,30 @@ pub const QWEN: Manifest = Manifest {
     ],
 };
 
+pub const QWEN_TEXT: Manifest = Manifest {
+    source: "https://huggingface.co/Qwen/Qwen3-0.6B",
+    revision: "c1899de289a04d12100db370d81485cdf75e47ca",
+    license: "Apache-2.0",
+    runtime: "Candle 0.11.1; unquantized BF16 weights; F32 CPU or BF16 Apple Metal",
+    files: &[
+        Artifact {
+            name: "config.json",
+            bytes: 726,
+            sha256: "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+        },
+        Artifact {
+            name: "tokenizer.json",
+            bytes: 11422654,
+            sha256: "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        },
+        Artifact {
+            name: "model.safetensors",
+            bytes: 1503300328,
+            sha256: "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+        },
+    ],
+};
+
 pub struct Store<'a> {
     root: &'a Path,
     manifest: Manifest,
