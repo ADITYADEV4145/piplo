@@ -48,6 +48,7 @@ const MIC_HOLD: u64 = 30_000_000;
 const GROUND_HOLD: u64 = 12_000_000;
 const INPUT_SENT: &str = "Sent desktop input. The resulting effect is not verified.";
 const MIC_LEASE: Duration = Duration::from_secs(300);
+const PLAYBACK_LEAD: Duration = Duration::from_millis(40);
 const BUDGET_PAUSED: &str =
     "Cloud spending paused. You can leave this call open or continue offline in Call mode.";
 const READY: &str = "Microphone off";
@@ -231,7 +232,7 @@ struct Run {
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Effect>>,
     grounding: Option<Grounding>,
-    readback: Option<Pending>,
+    readback: Option<(Pending, Instant)>,
     screen: Option<Screen>,
     last_frame: Option<Seen>,
     reply_frame: Option<u64>,
@@ -251,6 +252,8 @@ struct Run {
     replying: bool,
     interrupted: bool,
     playback: Option<(String, Instant, Instant)>,
+    jitter: Option<(String, Instant, Vec<f32>)>,
+    speech_ended: Option<Instant>,
     user: String,
     request_queued: bool,
     request_started: bool,
@@ -380,6 +383,8 @@ impl Run {
             replying: false,
             interrupted: false,
             playback: None,
+            jitter: None,
+            speech_ended: None,
             user: String::new(),
             request_queued: false,
             request_started: false,
@@ -475,11 +480,15 @@ impl Run {
                     }
                     eprintln!("Skydive: speech started");
                     self.mic.silence();
+                    self.jitter = None;
+                    self.speech_ended = None;
                     self.interrupted = self.replying;
-                    if let Some((id, start, end)) = self.playback.take()
-                        && now < end
-                    {
-                        let played_ms = now.saturating_duration_since(start).as_millis() as u64;
+                    if self.replying {
+                        self.socket.send(realtime::cancel_response());
+                    }
+                    if let Some((id, start, end)) = self.playback.take() {
+                        let played_ms =
+                            now.min(end).saturating_duration_since(start).as_millis() as u64;
                         self.socket.send(&realtime::truncate(&id, played_ms));
                     }
                     self.user.clear();
@@ -489,6 +498,9 @@ impl Run {
                     self.waiting_tool = None;
                     self.grounding = None;
                     panel.user.setStringValue(&ns_string("You: …"));
+                }
+                Event::SpeechStopped(id) if id == self.item => {
+                    self.speech_ended = Some(now);
                 }
                 Event::Committed(id)
                     if id == self.item && self.approval.is_none() && !self.request_started =>
@@ -561,12 +573,19 @@ impl Run {
                 Event::ReplyAudio(id, samples)
                     if !self.interrupted && self.socket.at_turn(self.turn) =>
                 {
-                    self.mic.play(&samples)?;
-                    let duration = Duration::from_secs_f64(
-                        samples.len() as f64 / f64::from(realtime::SAMPLE_RATE),
-                    );
-                    let (_, _, end) = self.playback.get_or_insert((id, now, now));
-                    *end = (*end).max(now) + duration;
+                    if let Some(ended) = self.speech_ended.take() {
+                        eprintln!(
+                            "Skydive: speech end -> first audio {} ms",
+                            now.duration_since(ended).as_millis()
+                        );
+                    }
+                    if self.playback.is_some() {
+                        self.play_audio(id, &samples, now)?;
+                    } else if let Some((_, _, buffered)) = &mut self.jitter {
+                        buffered.extend(samples);
+                    } else {
+                        self.jitter = Some((id, now + PLAYBACK_LEAD, samples));
+                    }
                 }
                 Event::ReplyDelta(text) if !self.interrupted => {
                     update(&mut self.reply, &panel.reply, "Piplo", &text);
@@ -613,8 +632,25 @@ impl Run {
             panel.reply.setStringValue(&ns_string("Piplo: …"));
             self.socket.send(realtime::respond());
         }
+        if self
+            .jitter
+            .as_ref()
+            .is_some_and(|(_, play_at, _)| now >= *play_at)
+            && self.socket.at_turn(self.turn)
+            && let Some((id, _, samples)) = self.jitter.take()
+        {
+            self.play_audio(id, &samples, now)?;
+        }
         self.ground_tick(panel, now);
-        if let Some(status) = self.readback.as_ref().and_then(Pending::result) {
+        if let Some((status, started)) = self
+            .readback
+            .as_ref()
+            .and_then(|(pending, started)| pending.result().map(|status| (status, *started)))
+        {
+            eprintln!(
+                "Skydive: tool dispatch -> done {} ms",
+                started.elapsed().as_millis()
+            );
             panel.status.setStringValue(&ns_string(status));
             self.readback = None;
             if let Some(screen) = &mut self.screen {
@@ -632,9 +668,24 @@ impl Run {
         Ok(())
     }
 
+    fn play_audio(
+        &mut self,
+        id: String,
+        samples: &[f32],
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        self.mic.play(samples)?;
+        let duration =
+            Duration::from_secs_f64(samples.len() as f64 / f64::from(realtime::SAMPLE_RATE));
+        let (_, _, end) = self.playback.get_or_insert((id, now, now));
+        *end = (*end).max(now) + duration;
+        Ok(())
+    }
+
     fn pause_budget(&mut self, panel: &ViewState) {
         self.budget_paused = true;
         self.mic.silence();
+        self.jitter = None;
         self.reset_audio();
         self.stop_screen(panel);
         self.socket.task.cancel();
@@ -650,6 +701,8 @@ impl Run {
         self.socket.task.cancel();
         self.ready = false;
         self.mic.silence();
+        self.jitter = None;
+        self.speech_ended = None;
         self.playback = None;
         self.replying = false;
         self.reply_budget = None;
@@ -687,7 +740,7 @@ impl Run {
             self.drain.clear();
             self.reset_audio();
         }
-        if !self.processed && (self.replying || self.playback.is_some()) {
+        if !self.processed && (self.replying || self.playback.is_some() || self.jitter.is_some()) {
             self.drain.clear();
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
@@ -848,11 +901,14 @@ impl Run {
     }
 
     fn dispatch(&mut self, panel: &ViewState, now: Instant, effect: Effect) -> &'static str {
+        let started = Instant::now();
         let fresh = || self.socket.at_turn(self.turn);
+        let mut awaiting_readback = false;
         let result = match effect {
             Effect::Desktop(action) => match action.dispatch(fresh) {
                 Ok(Dispatched::AwaitingReadback(readback)) => {
-                    self.readback = Some(readback);
+                    awaiting_readback = true;
+                    self.readback = Some((readback, started));
                     "Requested the action; waiting for independent verification."
                 }
                 Ok(Dispatched::Verified(status)) | Err(status) => status,
@@ -876,6 +932,12 @@ impl Run {
                 }
             }
         };
+        if !awaiting_readback {
+            eprintln!(
+                "Skydive: tool dispatch -> done {} ms",
+                started.elapsed().as_millis()
+            );
+        }
         if let Some(screen) = &mut self.screen {
             screen.refresh();
         }
