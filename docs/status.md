@@ -27,7 +27,7 @@ See [P07 verification](p07-workflow-verification.md) for the offline demo and ph
 4. **Costs:** Live entry points use SQLite with atomic daily admission across processes and restarts. Pending reservations after a crash count against the day’s cap. The ledger separates provider charges, estimates and verified completions by unit. These are local, not account-wide, limits.
 5. **Evaluation:** The Rust runner compares identical synthetic tasks across deterministic-only, Offline without weights, direct OpenAI replay, Hybrid/Jev replay, Luna Decisions replay and the opt-in qualified Offline Qwen3-4B route. Provider replays measure fixture parsing, budgeting and verified readback, not live quality or latency.
 
-**Evidence and remaining work:** See [P06 verification](p06-cloud-verification.md). Use hosted Apple Silicon CI for native build/test evidence. Physical Mac UI and authorized live provider smoke tests remain pending.
+**Evidence and remaining work:** On an M4 Pro with macOS 26.5, the OpenAI terminal smoke test verified a highlight (962,500 nano-USD). Jev timed out in Piplo; a separate direct request returned HTTP 401. The loopback regression verifies prompt 401 handling and zero-charge accounting, not the cause of the live timeout. See [P06 verification](p06-cloud-verification.md). Physical Mac UI and a successful live Jev run remain pending.
 
 ## P05 — Offline deterministic planner and opt-in local metadata
 
