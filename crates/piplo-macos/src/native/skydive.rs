@@ -314,15 +314,13 @@ impl Run {
                     self.user.clear();
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
-                Event::Committed => {
-                    if self.responses < realtime::MAX_RESPONSES && !self.replying {
-                        self.responses += 1;
-                        self.replying = true;
-                        self.interrupted = false;
-                        self.reply.clear();
-                        panel.reply.setStringValue(&ns_string("Piplo: …"));
-                        self.socket.send(realtime::respond());
-                    }
+                Event::Committed if self.responses < realtime::MAX_RESPONSES && !self.replying => {
+                    self.responses += 1;
+                    self.replying = true;
+                    self.interrupted = false;
+                    self.reply.clear();
+                    panel.reply.setStringValue(&ns_string("Piplo: …"));
+                    self.socket.send(realtime::respond());
                 }
                 Event::UserDelta(text) => {
                     update(&mut self.user, &panel.user, "You", &text);
