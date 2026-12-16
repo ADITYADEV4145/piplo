@@ -1,7 +1,7 @@
 use crate::report::{Comparison, Report};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, linkat, openat, unlinkat};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
@@ -59,6 +59,10 @@ impl Scope {
     }
 
     fn read(&self, name: &str) -> io::Result<String> {
+        self.read_snapshot(name).map(|(text, _)| text)
+    }
+
+    fn read_snapshot(&self, name: &str) -> io::Result<(String, FileStamp)> {
         self.identity()?;
         let fd = openat(
             &self.directory,
@@ -67,21 +71,33 @@ impl Scope {
             Mode::empty(),
         )?;
         let file = File::from(fd);
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "expected a regular file",
             ));
         }
         let mut text = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        (&file).take(LIMIT + 1).read_to_string(&mut text)?;
         if text.len() as u64 > LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file exceeds the report limit",
             ));
         }
-        Ok(text)
+        let stamp = FileStamp::from(metadata);
+        if FileStamp::from(file.metadata()?) != stamp {
+            return Err(io::Error::other("file changed while being read"));
+        }
+        Ok((text, stamp))
+    }
+
+    fn locked<T>(&self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        rustix::fs::flock(&self.directory, FlockOperation::NonBlockingLockExclusive)?;
+        let result = action();
+        let _ = rustix::fs::flock(&self.directory, FlockOperation::Unlock);
+        result
     }
 
     pub fn compare(&self, names: &[&str]) -> io::Result<Comparison> {
@@ -148,6 +164,65 @@ pub struct Draft {
 pub struct Receipt {
     pub path: PathBuf,
     pub bytes: usize,
+    undo: Option<Undo>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<Metadata> for FileStamp {
+    fn from(meta: Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Undo {
+    output_id: (u64, u64),
+    name: String,
+    text: String,
+    stamp: FileStamp,
+}
+
+impl Receipt {
+    pub fn undo(&mut self, output: &Scope) -> io::Result<()> {
+        let undo = self
+            .undo
+            .as_ref()
+            .ok_or_else(|| io::Error::other("undo already used"))?;
+        output.locked(|| {
+            if output.identity()? != undo.output_id {
+                return Err(io::Error::other("original output directory is unavailable"));
+            }
+            let (text, stamp) = output.read_snapshot(&undo.name)?;
+            if stamp != undo.stamp || text != undo.text {
+                return Err(io::Error::other("draft changed; leaving it untouched"));
+            }
+            unlinkat(&output.directory, undo.name.as_str(), AtFlags::empty())?;
+            match rustix::fs::statat(
+                &output.directory,
+                undo.name.as_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Err(rustix::io::Errno::NOENT) => Ok(()),
+                _ => Err(io::Error::other("could not verify draft removal")),
+            }
+        })?;
+        self.undo = None;
+        Ok(())
+    }
 }
 
 impl Draft {
@@ -190,8 +265,7 @@ impl Draft {
         if source.identity()? != self.source_id || output.identity()? != self.output_id {
             return Err(io::Error::other("approved source or output scope changed"));
         }
-        rustix::fs::flock(&output.directory, FlockOperation::NonBlockingLockExclusive)?;
-        let result = (|| {
+        output.locked(|| {
             check()?;
             let stage = format!(
                 ".piplo-{}-{}",
@@ -205,6 +279,7 @@ impl Draft {
                 Mode::RUSR | Mode::WUSR,
             )?;
             let mut file = File::from(fd);
+            let mut staged = true;
             let result = (|| {
                 file.write_all(self.body.as_bytes())?;
                 file.sync_all()?;
@@ -241,19 +316,28 @@ impl Draft {
                     self.name.as_str(),
                     AtFlags::empty(),
                 )?;
-                if output.read(&self.name)? != self.body {
+                unlinkat(&output.directory, stage.as_str(), AtFlags::empty())?;
+                staged = false;
+                let (text, stamp) = output.read_snapshot(&self.name)?;
+                if text != self.body || stamp != FileStamp::from(file.metadata()?) {
                     return Err(io::Error::other("draft readback differed"));
                 }
                 Ok(Receipt {
                     path: self.destination(output),
-                    bytes: self.body.len(),
+                    bytes: text.len(),
+                    undo: Some(Undo {
+                        output_id: self.output_id,
+                        name: self.name.clone(),
+                        text,
+                        stamp,
+                    }),
                 })
             })();
-            let _ = unlinkat(&output.directory, stage.as_str(), AtFlags::empty());
+            if staged {
+                let _ = unlinkat(&output.directory, stage.as_str(), AtFlags::empty());
+            }
             result
-        })();
-        let _ = rustix::fs::flock(&output.directory, FlockOperation::Unlock);
-        result
+        })
     }
 }
 
@@ -400,5 +484,40 @@ mod tests {
         assert!(draft.publish(&source, &output, &stop).is_err());
         assert_eq!(output.read("summary.md").unwrap(), "new user edits");
         assert_eq!(std::fs::read_dir(&output.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn undo_removes_only_its_verified_unedited_revision() {
+        let root = fixture().unwrap();
+        let source = Scope::open(root.path()).unwrap();
+        let output = Scope::open(&root.path().join("drafts")).unwrap();
+        let stop = AtomicBool::new(false);
+        let base = output.path.join("summary.md");
+        std::fs::write(&base, "keep original").unwrap();
+        let publish = || {
+            output
+                .prepare(&source, source.compare(NAMES).unwrap())
+                .unwrap()
+                .publish(&source, &output, &stop)
+                .unwrap()
+        };
+        let mut first = publish();
+        first.undo(&output).unwrap();
+        assert!(!first.path.exists());
+        assert!(first.undo(&output).is_err());
+        let mut edited = publish();
+        std::fs::write(&edited.path, "user edited revision").unwrap();
+        assert!(edited.undo(&output).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&edited.path).unwrap(),
+            "user edited revision"
+        );
+        let mut replaced = publish();
+        let same_text = std::fs::read_to_string(&replaced.path).unwrap();
+        std::fs::rename(&replaced.path, output.path.join("moved.md")).unwrap();
+        std::fs::write(&replaced.path, &same_text).unwrap();
+        assert!(replaced.undo(&output).is_err());
+        assert_eq!(std::fs::read_to_string(&replaced.path).unwrap(), same_text);
+        assert_eq!(std::fs::read_to_string(base).unwrap(), "keep original");
     }
 }

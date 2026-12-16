@@ -1,4 +1,4 @@
-use piplo_workflows::{Recording, Scope, Step, Store, Workflow, fixture};
+use piplo_workflows::{Receipt, Recording, Scope, Step, Store, Workflow, fixture};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -14,6 +14,7 @@ pub fn demo(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let target = Scope::open(&root.path().join("drafts"))?;
     let mut comparison = None;
     let mut prepared = None::<piplo_workflows::Draft>;
+    let mut last_receipt = None::<Receipt>;
     writeln!(output, "Offline · disposable reports · no account needed")?;
     writeln!(
         output,
@@ -68,6 +69,7 @@ pub fn demo(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                         receipt.path.display(),
                         receipt.bytes
                     )?;
+                    last_receipt = Some(receipt);
                 } else {
                     writeln!(output, "No fresh draft to approve.")?;
                 }
@@ -77,11 +79,25 @@ pub fn demo(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                 prepared = None;
                 writeln!(output, "Stopped. No pending write.")?;
             }
+            "undo" => {
+                if let Some(receipt) = last_receipt.as_mut() {
+                    undo(receipt, &target, &mut output)?;
+                } else {
+                    writeln!(output, "No verified draft to undo.")?;
+                }
+            }
             "quit" => break,
             _ => writeln!(output, "Unknown command. Nothing written.")?,
         }
     }
     Ok(())
+}
+
+fn undo(receipt: &mut Receipt, output: &Scope, mut writer: impl Write) -> io::Result<()> {
+    match receipt.undo(output) {
+        Ok(()) => writeln!(writer, "Undo verified: removed {}", receipt.path.display()),
+        Err(error) => writeln!(writer, "Undo refused: {error}"),
+    }
 }
 
 pub fn teach(args: &[OsString], mut input: impl BufRead, mut writer: impl Write) -> io::Result<()> {
@@ -175,13 +191,23 @@ pub fn teach(args: &[OsString], mut input: impl BufRead, mut writer: impl Write)
                 if store.load(name)? != Some((version, workflow)) {
                     return Err(io::Error::other("workflow changed; review a fresh replay"));
                 }
-                let receipt = draft.publish(&source, &output, &AtomicBool::new(false))?;
+                let mut receipt = draft.publish(&source, &output, &AtomicBool::new(false))?;
                 writeln!(
                     writer,
                     "Verified {} ({} bytes).",
                     receipt.path.display(),
                     receipt.bytes
                 )?;
+                writeln!(
+                    writer,
+                    "Type undo to remove the unedited draft, or press Return to finish."
+                )?;
+                writer.flush()?;
+                command.clear();
+                input.read_line(&mut command)?;
+                if command.trim() == "undo" {
+                    undo(&mut receipt, &output, &mut writer)?;
+                }
             }
         }
         _ => return Err(help()),
