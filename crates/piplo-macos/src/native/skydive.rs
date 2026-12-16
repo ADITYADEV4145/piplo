@@ -18,6 +18,7 @@ use objc2_app_kit::{
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
 use objc2_foundation::{
     NSError, NSHTTPURLResponse, NSMutableURLRequest, NSPoint, NSRect, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, NSURLRequest, NSURLSession,
@@ -27,7 +28,7 @@ use objc2_foundation::{
 use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
     Keychain, Provider, grounding,
-    ledger::{Caps, Ledger, Rate, Reservation, Unit, Usage},
+    ledger::{Ledger, Rate, Reservation, Unit, Usage},
     realtime::{self, Approval, Event, Input, Pointer, Tool},
 };
 use std::{
@@ -41,11 +42,13 @@ use std::{
 };
 
 const FRAME: usize = realtime::AUDIO_FRAME;
-const REPLY_HOLD: u64 = 60_000_000;
+const REPLY_HOLD: u64 = 10_000_000;
 const MIC_HOLD: u64 = 30_000_000;
 const GROUND_HOLD: u64 = 12_000_000;
 const INPUT_SENT: &str = "Sent desktop input. The resulting effect is not verified.";
 const MIC_LEASE: Duration = Duration::from_secs(300);
+const BUDGET_PAUSED: &str =
+    "Cloud spending paused. You can leave this call open or continue offline in Call mode.";
 const READY: &str = "Microphone off";
 const DISCLOSURE: &str = "Start sends audio and the display under your pointer to OpenAI.";
 
@@ -217,7 +220,10 @@ struct Run {
     activity: realtime::Activity,
     lease_end: Instant,
     ledger: Ledger,
-    mic_budget: Reservation,
+    mic_budget: Option<Reservation>,
+    budget_cap: u64,
+    budget_paused: bool,
+    speech: Retained<AVSpeechSynthesizer>,
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Effect>>,
     grounding: Option<Grounding>,
@@ -284,16 +290,15 @@ enum Grounding {
     },
 }
 
-fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str> {
+fn cloud_hold(ledger: &Ledger, amount: u64, cap: u64) -> Result<Reservation, &'static str> {
     ledger
-        .reserve(
+        .reserve_realtime(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
                 / 86_400,
-            1,
-            Some(Rate {
+            Rate {
                 dated: "2026-12-16",
                 unit: Unit::NanoUsd,
                 input: 1,
@@ -302,17 +307,14 @@ fn cloud_hold(ledger: &Ledger, amount: u64) -> Result<Reservation, &'static str>
                 image: None,
                 audio_millis: None,
                 minimum: 0,
-            }),
+            },
             Usage {
                 input: amount,
                 ..Usage::default()
             },
-            Caps {
-                per_task: 100_000_000,
-                daily: 100_000_000,
-            },
+            cap,
         )
-        .map_err(|_| "Piplo's daily cloud spend cap was reached or unavailable. Microphone off.")
+        .map_err(|_| BUDGET_PAUSED)
 }
 
 impl Run {
@@ -332,8 +334,13 @@ impl Run {
                 _ => return Err("Allow Piplo or Terminal in Privacy & Security → Microphone."),
             }
         }
-        let ledger = Ledger::open_user().map_err(|_| "Cloud spend ledger unavailable.")?;
-        let mic_budget = cloud_hold(&ledger, MIC_HOLD)?;
+        let ledger = Ledger::open_realtime_user().map_err(|_| "Cloud spend ledger unavailable.")?;
+        let budget_cap = realtime::daily_cap(
+            std::env::var("PIPLO_REALTIME_DAILY_CAP_CENTS")
+                .ok()
+                .as_deref(),
+        );
+        let mic_budget = cloud_hold(&ledger, MIC_HOLD, budget_cap).ok();
         let socket = Socket::connect()?;
         let (mic, drain, processed) = match VoiceIo::start() {
             Ok((mic, drain)) => (mic, drain, true),
@@ -355,6 +362,10 @@ impl Run {
             lease_end: now + MIC_LEASE,
             ledger,
             mic_budget,
+            budget_cap,
+            budget_paused: false,
+            // SAFETY: The synthesizer is owned and used on the AppKit thread.
+            speech: unsafe { AVSpeechSynthesizer::new() },
             reply_budget: None,
             approval: None,
             grounding: None,
@@ -392,9 +403,20 @@ impl Run {
         if self.activity.expired(now) {
             return Err("Ended after five minutes of inactivity. Microphone off.");
         }
-        if now >= self.lease_end {
-            self.mic_budget = cloud_hold(&self.ledger, MIC_HOLD)?;
-            self.lease_end = now + MIC_LEASE;
+        if !self.budget_paused {
+            if now >= self.lease_end {
+                self.mic_budget = None;
+                self.mic_budget = cloud_hold(&self.ledger, MIC_HOLD, self.budget_cap).ok();
+                self.lease_end = now + MIC_LEASE;
+            }
+            if self.mic_budget.is_none() {
+                self.pause_budget(panel);
+            }
+        }
+        if self.budget_paused {
+            self.mic.pump()?;
+            self.drain.clear();
+            return Ok(());
         }
         self.audio_tick(panel, now)?;
         if let Some(point) = &mut self.point {
@@ -421,7 +443,9 @@ impl Run {
                 }
                 Event::SpeechStarted(id) => {
                     self.activity.heard(now);
-                    self.mic_budget.mark_sent();
+                    if let Some(budget) = &mut self.mic_budget {
+                        budget.mark_sent();
+                    }
                     self.turn = self.turn.wrapping_add(1);
                     self.item = id;
                     self.readback = None;
@@ -531,11 +555,21 @@ impl Run {
                 Event::ReplyDelta(text) if !self.interrupted => {
                     update(&mut self.reply, &panel.reply, "Piplo", &text);
                 }
-                Event::ReplyDone(cost) => {
+                Event::ReplyDone(cost, cancelled) => {
                     self.replying = false;
-                    if let (Some(budget), Some(cost)) = (self.reply_budget.take(), cost) {
-                        budget.reconcile(Usage { input: cost, ..Usage::default() })
-                            .map_err(|_| "Realtime usage exceeded the local reservation. Microphone off.")?;
+                    if let Some(budget) = self.reply_budget.take() {
+                        let settled = match cost {
+                            Some(cost) => budget.reconcile(Usage {
+                                input: cost,
+                                ..Usage::default()
+                            }),
+                            None if cancelled => budget.release_without_charge(),
+                            None => Ok(()),
+                        };
+                        if settled.is_err() {
+                            self.pause_budget(panel);
+                            return Ok(());
+                        }
                     }
                     eprintln!("Skydive: response finished");
                 }
@@ -548,7 +582,10 @@ impl Run {
             }
         }
         if !self.replying && self.socket.at_turn(self.turn) && self.request_queued {
-            let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
+            let Ok(mut budget) = cloud_hold(&self.ledger, REPLY_HOLD, self.budget_cap) else {
+                self.pause_budget(panel);
+                return Ok(());
+            };
             budget.mark_sent();
             self.reply_budget = Some(budget);
             self.replying = true;
@@ -578,6 +615,19 @@ impl Run {
             self.playback = None;
         }
         Ok(())
+    }
+
+    fn pause_budget(&mut self, panel: &ViewState) {
+        self.budget_paused = true;
+        self.mic.silence();
+        self.reset_audio();
+        self.stop_screen(panel);
+        panel.status.setStringValue(&ns_string(BUDGET_PAUSED));
+        eprintln!("Skydive: {BUDGET_PAUSED}");
+        // SAFETY: Speech synthesis and the graph are both owned on this thread.
+        let utterance =
+            unsafe { AVSpeechUtterance::speechUtteranceWithString(&ns_string(BUDGET_PAUSED)) };
+        self.mic.speak(&self.speech, &utterance);
     }
 
     fn audio_tick(&mut self, panel: &ViewState, now: Instant) -> Result<(), &'static str> {
@@ -919,7 +969,7 @@ impl Run {
                 (target, frame, Some(continuation))
             }
         };
-        let Ok(mut budget) = cloud_hold(&self.ledger, GROUND_HOLD) else {
+        let Ok(mut budget) = cloud_hold(&self.ledger, GROUND_HOLD, self.budget_cap) else {
             panel.status.setStringValue(&ns_string(
                 "Not enough local cloud budget for grounding. No click.",
             ));
@@ -1093,7 +1143,9 @@ define_class!(
                 state.screen_status.setStringValue(&ns_string("Start the mic session before sharing."));
                 return;
             };
-            if run.screen.is_some() {
+            if run.budget_paused {
+                state.screen_status.setStringValue(&ns_string("Screen off · Cloud spending paused."));
+            } else if run.screen.is_some() {
                 run.stop_screen(&state);
             } else {
                 run.start_screen(&state);

@@ -52,6 +52,15 @@ impl Daily {
         self.0.lock().map_err(|_| BudgetError::Storage)
     }
 
+    pub fn expire_realtime_leases(&self) -> Result<(), BudgetError> {
+        // Preserve potentially billed usage from dead sessions as an estimate.
+        storage(
+            self.lock()?
+                .execute("UPDATE spend_lease SET status=2 WHERE status=0", []),
+        )?;
+        Ok(())
+    }
+
     pub fn reserve(&self, day: u64, unit: Unit, amount: u64, cap: u64) -> Result<i64, BudgetError> {
         let (day, unit, amount, cap) =
             (number(day)?, unit_key(unit), number(amount)?, number(cap)?);

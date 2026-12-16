@@ -10,6 +10,12 @@ pub const SAMPLE_RATE: u32 = 24_000;
 pub const AUDIO_FRAME: usize = SAMPLE_RATE as usize / 25;
 pub const IDLE: Duration = Duration::from_secs(300);
 
+pub fn daily_cap(cents: Option<&str>) -> u64 {
+    cents
+        .and_then(|value| value.parse::<u32>().ok())
+        .map_or(5_000_000_000, |cents| u64::from(cents) * 10_000_000)
+}
+
 #[derive(Default)]
 pub struct ConnectingAudio(VecDeque<[i16; AUDIO_FRAME]>);
 
@@ -267,7 +273,7 @@ pub enum Event {
     ReplyStarted,
     ReplyAudio(String, Vec<f32>),
     ReplyDelta(String),
-    ReplyDone(Option<u64>),
+    ReplyDone(Option<u64>, bool),
     Failed,
 }
 
@@ -333,9 +339,10 @@ pub fn event(raw: &str) -> Event {
             text("delta").map_or(Event::Failed, Event::ReplyDelta)
         }
         Some("response.done") => match value["response"]["status"].as_str() {
-            Some("completed" | "cancelled") => {
-                Event::ReplyDone(usage_cost(&value["response"]["usage"]))
-            }
+            Some(status @ ("completed" | "cancelled")) => Event::ReplyDone(
+                usage_cost(&value["response"]["usage"]),
+                status == "cancelled",
+            ),
             _ => Event::Failed,
         },
         Some("error" | "conversation.item.input_audio_transcription.failed") | None => {
@@ -396,9 +403,21 @@ mod tests {
             event(
                 r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":3,"input_token_details":{"text_tokens":2,"audio_tokens":1},"output_tokens":1,"output_token_details":{"audio_tokens":1}}}}"#
             ),
-            Event::ReplyDone(Some(104_000))
+            Event::ReplyDone(Some(104_000), false)
         );
         assert!(usage_cost(&json!({"input_tokens": 1, "input_token_details": {"text_tokens": 2}, "output_tokens": 0})).is_none());
+    }
+
+    #[test]
+    fn realtime_cap_is_configurable_and_cancellation_can_have_no_usage() {
+        assert_eq!(daily_cap(None), 5_000_000_000);
+        assert_eq!(daily_cap(Some("70")), 700_000_000);
+        assert_eq!(daily_cap(Some("0")), 0);
+        assert_eq!(daily_cap(Some("-1")), daily_cap(None));
+        assert_eq!(
+            event(r#"{"type":"response.done","response":{"status":"cancelled"}}"#),
+            Event::ReplyDone(None, true)
+        );
     }
 
     #[test]

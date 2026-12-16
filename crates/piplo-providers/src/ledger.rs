@@ -112,10 +112,33 @@ struct State {
 pub struct Ledger {
     state: Arc<Mutex<State>>,
     daily: Option<Arc<Daily>>,
+    _realtime_lock: Option<Arc<std::fs::File>>,
 }
 
 impl Ledger {
     pub fn open_user() -> Result<Self, BudgetError> {
+        Self::open(&Self::user_directory()?.join("spend.sqlite3"))
+    }
+
+    pub fn open_realtime_user() -> Result<Self, BudgetError> {
+        let directory = Self::user_directory()?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("realtime-spend.lock"))
+            .map_err(|_| BudgetError::Storage)?;
+        lock.try_lock().map_err(|_| BudgetError::Storage)?;
+        let mut ledger = Self::open(&directory.join("realtime-spend.sqlite3"))?;
+        if let Some(db) = &ledger.daily {
+            db.expire_realtime_leases()?;
+        }
+        ledger._realtime_lock = Some(Arc::new(lock));
+        Ok(ledger)
+    }
+
+    fn user_directory() -> Result<std::path::PathBuf, BudgetError> {
         let home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
             .ok_or(BudgetError::Storage)?;
@@ -125,7 +148,7 @@ impl Ledger {
             ".local/state/piplo"
         });
         std::fs::create_dir_all(&directory).map_err(|_| BudgetError::Storage)?;
-        Self::open(&directory.join("spend.sqlite3"))
+        Ok(directory)
     }
 
     pub fn open(path: &std::path::Path) -> Result<Self, BudgetError> {
@@ -180,8 +203,30 @@ impl Ledger {
             amount,
             sent: false,
             settled: false,
+            strict: true,
             durable_id,
         })
+    }
+
+    pub fn reserve_realtime(
+        &self,
+        day: u64,
+        rate: Rate,
+        ceiling: Usage,
+        cap: u64,
+    ) -> Result<Reservation, BudgetError> {
+        let mut reservation = self.reserve(
+            day,
+            1,
+            Some(rate),
+            ceiling,
+            Caps {
+                per_task: cap,
+                daily: cap,
+            },
+        )?;
+        reservation.strict = false;
+        Ok(reservation)
     }
 
     pub fn day(&self, day: u64, unit: Unit) -> Result<Spend, BudgetError> {
@@ -215,11 +260,12 @@ pub struct Reservation {
     amount: u64,
     sent: bool,
     settled: bool,
+    strict: bool,
     durable_id: Option<i64>,
 }
 
 impl Reservation {
-    pub(crate) fn release_without_charge(mut self) -> Result<(), BudgetError> {
+    pub fn release_without_charge(mut self) -> Result<(), BudgetError> {
         self.settle(Some(0))
     }
 
@@ -237,10 +283,11 @@ impl Reservation {
 
     fn settle(&mut self, provider: Option<u64>) -> Result<(), BudgetError> {
         let amount = provider.unwrap_or(if self.sent { self.amount } else { 0 });
+        let exceeded = self.strict && amount > self.amount;
         let mut state = self.ledger.lock();
         self.settled = true;
         if let (Some(db), Some(id)) = (&self.ledger.daily, self.durable_id) {
-            db.settle(id, amount, provider.is_some(), amount > self.amount)?;
+            db.settle(id, amount, provider.is_some(), exceeded)?;
         }
         let update = |spend: &mut Spend| {
             spend.reserved -= self.amount;
@@ -263,7 +310,7 @@ impl Reservation {
                 .get_mut(&(self.day, self.task, self.rate.unit))
                 .expect("reserved task"),
         );
-        if amount > self.amount {
+        if exceeded {
             state.exceeded = true;
             Err(BudgetError::AboveReservation)
         } else {
@@ -283,6 +330,26 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_settles_above_its_estimate_without_poisoning_later_turns() {
+        let ledger = Ledger::default();
+        let reserve = || ledger.reserve_realtime(1, RATE, CEILING, 500);
+        let mut reply = reserve().unwrap();
+        reply.mark_sent();
+        reply
+            .reconcile(Usage {
+                input: 20,
+                ..Usage::default()
+            })
+            .unwrap();
+        assert_eq!(ledger.day(1, RATE.unit).unwrap().provider, 200);
+        let mut cancelled = reserve().unwrap();
+        cancelled.mark_sent();
+        cancelled.release_without_charge().unwrap();
+        assert_eq!(ledger.day(1, RATE.unit).unwrap().reserved, 0);
+        assert!(reserve().is_ok());
+    }
 
     #[test]
     fn sqlite_limits_survive_reopen_and_include_other_connections() {
