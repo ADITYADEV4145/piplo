@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "piplo-parakeet-comparison"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+hound = "=3.5.1"
+parakeet-rs = { version = "=0.5.0", default-features = false, features = ["cpu", "api-28", "load-dynamic"] }
