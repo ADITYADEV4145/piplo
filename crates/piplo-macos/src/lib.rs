@@ -14,3 +14,8 @@ mod native;
 pub fn run() -> u8 {
     native::run()
 }
+
+#[cfg(target_os = "macos")]
+pub fn run_fixture() -> u8 {
+    native::run_fixture()
+}

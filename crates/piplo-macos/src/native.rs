@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 mod ax;
+mod fixture;
 mod guide;
 mod menu;
 mod panel;
@@ -31,6 +32,8 @@ use shortcuts::{ASK_OPTIONS, Hotkeys};
 use std::cell::RefCell;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
+
+pub(super) use fixture::run_fixture;
 
 const ASK_KEY: &str = "PiploAskShortcutPreset";
 const FRAME_WINDOW: Duration = Duration::from_millis(750);
