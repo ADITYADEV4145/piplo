@@ -4987,6 +4987,7 @@ dependencies = [
  "piplo-models",
  "piplo-perception",
  "piplo-planner",
+ "piplo-providers",
  "piplo-runtime",
  "serde_json",
 ]

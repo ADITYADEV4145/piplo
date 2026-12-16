@@ -48,8 +48,7 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                 writeln!(output, "Stopped.")?;
             }
             "change" => {
-                state.revision += 1;
-                state.changed = true;
+                state.change();
                 writeln!(output, "Fixture changed.")?;
             }
             "approve" => {
@@ -67,15 +66,7 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                     writeln!(output, "Stale or revoked. No effect.")?;
                     continue;
                 };
-                match step.expected {
-                    Expected::Highlighted(id) => state.highlighted = Some(id),
-                    Expected::Opened(id) => state.opened = Some(id),
-                }
-                let observed = match step.expected {
-                    Expected::Highlighted(id) => state.highlighted == Some(id),
-                    Expected::Opened(id) => state.opened == Some(id),
-                };
-                if observed {
+                if state.dispatch_and_read_back(step.expected) {
                     writeln!(output, "Verified {:?}.", step.expected)?;
                     if let Some(next) = continuation.take() {
                         pending = propose(&mut session, &state, &next, &mut output)?;
@@ -136,7 +127,7 @@ fn propose(
 }
 
 #[derive(Default)]
-struct Fixture {
+pub(crate) struct Fixture {
     revision: u64,
     changed: bool,
     opened: Option<CandidateId>,
@@ -144,7 +135,23 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn candidates(&self) -> [Candidate<'static>; 2] {
+    pub(crate) fn change(&mut self) {
+        self.revision += 1;
+        self.changed = true;
+    }
+
+    pub(crate) fn dispatch_and_read_back(&mut self, expected: Expected) -> bool {
+        match expected {
+            Expected::Highlighted(id) => self.highlighted = Some(id),
+            Expected::Opened(id) => self.opened = Some(id),
+        }
+        match expected {
+            Expected::Highlighted(id) => self.highlighted == Some(id),
+            Expected::Opened(id) => self.opened == Some(id),
+        }
+    }
+
+    pub(crate) fn candidates(&self) -> [Candidate<'static>; 2] {
         [
             Candidate {
                 id: CandidateId(1),
@@ -161,7 +168,7 @@ impl Fixture {
         ]
     }
 
-    fn snapshot<'a>(&self, candidates: &'a [Candidate<'a>]) -> Snapshot<'a> {
+    pub(crate) fn snapshot<'a>(&self, candidates: &'a [Candidate<'a>]) -> Snapshot<'a> {
         Snapshot {
             binding: Binding {
                 scope: Scope {
