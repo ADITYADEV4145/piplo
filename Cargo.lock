@@ -4676,6 +4676,9 @@ version = "0.1.0"
 dependencies = [
  "piplo-core",
  "piplo-fixtures",
+ "piplo-models",
+ "piplo-perception",
+ "piplo-planner",
  "piplo-runtime",
  "serde_json",
 ]

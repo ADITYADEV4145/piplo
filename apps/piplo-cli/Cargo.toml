@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 piplo-core = { path = "../../crates/piplo-core" }
 piplo-fixtures = { path = "../../crates/piplo-fixtures" }
+piplo-models = { path = "../../crates/piplo-models" }
+piplo-perception = { path = "../../crates/piplo-perception" }
+piplo-planner = { path = "../../crates/piplo-planner" }
 piplo-runtime = { path = "../../crates/piplo-runtime" }
 serde_json = "=1.0.151"
 

@@ -1,4 +1,5 @@
 mod demo;
+mod offline;
 
 use piplo_fixtures::{benchmark, replay};
 use std::env;
@@ -6,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: piplo-cli <demo | replay <fixture.jsonl> | bench>";
+const USAGE: &str = "Usage: piplo-cli <demo | offline | replay <fixture.jsonl> | bench>";
 
 fn main() -> ExitCode {
     match run() {
@@ -23,6 +24,7 @@ fn run() -> io::Result<()> {
     let mut output = io::stdout().lock();
     match arguments.as_slice() {
         [command] if command == "demo" => demo::run(io::stdin().lock(), &mut output),
+        [command] if command == "offline" => offline::run(io::stdin().lock(), &mut output),
         [command, path] if command == "replay" => {
             replay::run(BufReader::new(File::open(path)?), &mut output)
         }
