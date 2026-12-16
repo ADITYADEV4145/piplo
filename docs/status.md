@@ -1,5 +1,15 @@
 # Phase status
 
+## P07 — Editable local workflows and verified report demo
+
+1. **Files:** Scoped directory descriptors, simple report names, no symlink leaf traversal, bounded reads, unique date ordering, no-overwrite draft publication, and exact readback. The demo uses disposable synthetic reports.
+2. **Journeys:** The native hero guides the user to the approval control, verifies the fixture filter and Drive open, then hands back to the reviewed background comparison. Background mode checks the frontmost TextEdit identity across publication and can explicitly reveal the result in Finder after writing. Physical Finder/TextEdit behavior is pending.
+3. **Hero:** The runnable offline journey supports narrowing to latency and accuracy and choosing a table before approval. It preserves absent metrics and source units, links selected sources and shows a full replacement diff for revisions.
+4. **Teach:** The experimental CLI supports semantic review, naming, versioned SQLite storage, edit/delete, non-writing dry run, and one freshly approved, independently verified write per replay. It stores no capture or approval.
+5. **User control:** The key-free demo shows durable bundled source links, outgoing path, approval, cancellation, and verified receipt in text. Native background work has an inactive menu-bar status item and Stop. Undo removes only the unchanged draft associated with the live receipt; earlier drafts are preserved. No real recording or visual verification was performed.
+
+See [P07 verification](p07-workflow-verification.md) for the offline demo and physical macOS gate. Real Hybrid inference remains unavailable without authorized credentials.
+
 ## P06 — Scoped provider routing and budget controls
 
 1. **Contracts:** Jev 1.14 and GPT-5.4 Responses use bounded, typed candidate choices. OpenAI image input exists at the boundary but neither profile interface sends images. GPT-6 Luna Decisions is a text-only fixture comparison and cannot be called live.
@@ -8,7 +18,7 @@
 4. **Costs:** Live entry points use SQLite with atomic daily admission across processes and restarts. Pending reservations after a crash count against the day’s cap. The ledger separates provider charges, estimates and verified completions by unit. These are local, not account-wide, limits.
 5. **Evaluation:** The Rust runner compares identical synthetic tasks across deterministic-only, Offline without weights, direct OpenAI replay, Hybrid/Jev replay, Luna Decisions replay and the opt-in qualified Offline Qwen3-4B route. Provider replays measure fixture parsing, budgeting and verified readback, not live quality or latency.
 
-**Evidence and remaining work:** See [P06 verification](p06-cloud-verification.md). Use hosted Apple Silicon CI for native build/test evidence. Physical Mac UI and authorized live provider smoke tests remain pending. Next: P07 workflows and verified report comparison.
+**Evidence and remaining work:** See [P06 verification](p06-cloud-verification.md). Use hosted Apple Silicon CI for native build/test evidence. Physical Mac UI and authorized live provider smoke tests remain pending.
 
 ## P05 — Offline deterministic planner and opt-in local metadata
 
