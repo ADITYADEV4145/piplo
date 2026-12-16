@@ -35,6 +35,20 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        Some("--task-selftest") => {
+            match args
+                .next()
+                .filter(|_| args.next().is_none())
+                .ok_or("Usage: piplo-desktop --task-selftest \"<instruction>\"")
+                .and_then(|instruction| piplo_macos::task_selftest(&instruction))
+            {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Task self-test: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         Some("--mic-check") => {
             let seconds = args
                 .next()

@@ -11,7 +11,7 @@ use objc2_core_graphics::{
 use piplo_providers::realtime::{Input, Pointer};
 
 type Position = (f64, f64);
-type Frame = (u32, DisplayBounds, u64);
+pub(super) type Frame = (u32, DisplayBounds, u64);
 type Events = Vec<CFRetained<CGEvent>>;
 
 enum AccessibilityAction {
@@ -29,6 +29,7 @@ pub(super) struct Prepared {
     events: Events,
     accessibility: Option<AccessibilityAction>,
     pub cue: String,
+    pub progress: &'static str,
     pub marker_only: bool,
     pub review: bool,
     pub description: String,
@@ -36,54 +37,36 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    pub fn new(input: Input, frame: Option<Frame>, user: &str) -> Result<Self, &'static str> {
-        Self::in_space(input, frame, user, None)
-    }
-
-    pub fn pixel_click(
-        at: (u32, u32),
-        dimensions: (u32, u32),
-        frame: Frame,
-        user: &str,
-    ) -> Result<Self, &'static str> {
-        let x = u16::try_from(at.0).map_err(|_| "Invalid display coordinate.")?;
-        let y = u16::try_from(at.1).map_err(|_| "Invalid display coordinate.")?;
-        Self::in_space(
-            Input::Pointer(Pointer::Click, x, y),
-            Some(frame),
-            user,
-            Some(dimensions),
-        )
-    }
-
-    fn in_space(
+    pub fn new(
         input: Input,
-        frame: Option<Frame>,
+        captured: Frame,
         user: &str,
-        pixels: Option<(u32, u32)>,
+        dimensions: (u32, u32),
     ) -> Result<Self, &'static str> {
-        let (cue, marker_only, paired) = match &input {
-            Input::Pointer(Pointer::DoubleClick, ..) => ("Double-clicking", false, true),
-            Input::Pointer(Pointer::Click | Pointer::RightClick, ..) => ("Clicking", false, false),
-            Input::Pointer(Pointer::Move, ..) => ("Pointing", true, false),
-            Input::Text(_) => ("Typing", false, true),
-            Input::Key(_) => ("Pressing key", false, true),
-            Input::Scroll { .. } => ("Scrolling", false, false),
-            Input::Drag { .. } => ("Dragging", false, false),
+        let (cue, progress, marker_only, paired) = match &input {
+            Input::Pointer(Pointer::DoubleClick, ..) => {
+                ("Double-clicking", "Double-clicking a control.", false, true)
+            }
+            Input::Pointer(Pointer::Click | Pointer::RightClick, ..) => {
+                ("Clicking", "Clicking a control.", false, false)
+            }
+            Input::Pointer(Pointer::Move, ..) => {
+                ("Pointing", "Pointing at a location.", true, false)
+            }
+            Input::Text(_) => ("Typing", "Typing.", false, true),
+            Input::Key(_) => ("Pressing key", "Pressing a key.", false, true),
+            Input::Scroll { .. } => ("Scrolling", "Scrolling.", false, false),
+            Input::Drag { .. } => ("Dragging", "Dragging.", false, false),
         };
         let frame = if matches!(&input, Input::Text(_) | Input::Key(_)) {
             None
         } else {
-            Some(frame.ok_or(
-                "Share the display and request that action again; no fresh matching frame.",
-            )?)
+            Some(captured)
         };
-        let map = |pos: (u16, u16)| {
-            frame
-                .and_then(|(_, bounds, _)| match pixels {
-                    Some(size) => bounds.pixel_point((u32::from(pos.0), u32::from(pos.1)), size),
-                    None => bounds.point(pos),
-                })
+        let map = |pos: (u32, u32)| {
+            captured
+                .1
+                .pixel_point(pos, dimensions)
                 .ok_or("Invalid display coordinate.")
         };
         let mut events = Vec::new();
@@ -152,9 +135,15 @@ impl Prepared {
             }
             Input::Scroll { at, dx, dy } => {
                 let point = map(at)?;
-                let event =
-                    CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 2, -dy, -dx, 0)
-                        .ok_or("Could not create scroll event.")?;
+                let event = CGEvent::new_scroll_wheel_event2(
+                    None,
+                    CGScrollEventUnit::Pixel,
+                    2,
+                    -dy,
+                    -dx,
+                    0,
+                )
+                .ok_or("Could not create scroll event.")?;
                 CGEvent::set_location(Some(&event), CGPoint::new(point.0, point.1));
                 events.push(event);
                 marker = Some((point, false));
@@ -260,6 +249,7 @@ impl Prepared {
             events,
             accessibility,
             cue,
+            progress,
             marker_only,
             review,
             description,

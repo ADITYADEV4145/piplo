@@ -30,6 +30,11 @@ pub fn skydive_selftest() -> Result<(), &'static str> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn task_selftest(instruction: &str) -> Result<(), &'static str> {
+    native::task_selftest(instruction)
+}
+
+#[cfg(target_os = "macos")]
 pub fn run_fixture() -> u8 {
     native::run_fixture()
 }

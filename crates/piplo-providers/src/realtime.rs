@@ -87,7 +87,6 @@ impl CaptureWatchdog {
 }
 
 pub fn configure() -> String {
-    let coordinates = || json!({"x":coordinate(), "y":coordinate()});
     json!({
         "type": "session.update",
         "session": {
@@ -98,17 +97,7 @@ pub fn configure() -> String {
             "truncation": {"type": "retention_ratio", "retention_ratio": 0.75,
                 "token_limits": {"post_instructions": 1536}},
             "tools": [
-                function("open_app", "Propose opening an installed Mac app.", json!({"name":{"type":"string"}}), &["name"]),
-                function("open_url", "Propose opening an HTTPS URL in the default browser.", json!({"url":{"type":"string"}}), &["url"]),
-                function("type_text", "Insert plain text in the focused field. Never use with credentials or commands.", json!({"text":{"type":"string"}}), &["text"]),
-                function("click", "Click the specified visible control.", coordinates(), &["x","y"]),
-                function("double_click", "Double-click the specified location.", coordinates(), &["x","y"]),
-                function("right_click", "Open a context menu at the specified location.", coordinates(), &["x","y"]),
-                function("move", "Move the pointer without clicking.", coordinates(), &["x","y"]),
-                function("drag", "Drag from x,y to to_x,to_y.", json!({"x":coordinate(),"y":coordinate(),"to_x":coordinate(),"to_y":coordinate()}), &["x","y","to_x","to_y"]),
-                function("scroll", "Scroll at the specified location; positive moves down or right.", json!({"x":coordinate(),"y":coordinate(),"dx":{"type":"integer","minimum":-12,"maximum":12},"dy":{"type":"integer","minimum":-12,"maximum":12}}), &["x","y","dx","dy"]),
-                function("key", "Press a navigation or editing key combination, such as Tab, Shift+Tab, Escape, Enter, Backspace, Cmd+A or Cmd+Z.", json!({"combo":{"type":"string"}}), &["combo"]),
-                function("ground_click", "Hand off a single click requested by the user when you cannot confidently locate the described control. Never invent a target.", json!({"target":{"type":"string"}}), &["target"]),
+                function("do_task", "Hand off the user's complete desktop task to Piplo. Include requested targets and follow-up steps, never add actions the user did not ask for.", json!({"instruction":{"type":"string"}}), &["instruction"]),
                 function("point", "Point within the latest screenshot using its normalized 0–1000 coordinate system (top-left origin). Never clicks.", json!({
                     "x":{"type":"integer","minimum":0,"maximum":1000},
                     "y":{"type":"integer","minimum":0,"maximum":1000},
@@ -130,10 +119,6 @@ pub fn configure() -> String {
     }).to_string()
 }
 
-fn coordinate() -> Value {
-    json!({"type":"integer","minimum":0,"maximum":1000})
-}
-
 fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function", "name":name, "description":description, "parameters":{
         "type":"object", "properties":properties, "required":required, "additionalProperties":false
@@ -142,10 +127,7 @@ fn function(name: &str, description: &str, properties: Value, required: &[&str])
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tool {
-    OpenApp(String),
-    OpenUrl(String),
-    Input(Input),
-    GroundClick(String),
+    DoTask(String),
     Point { x: u16, y: u16, label: String },
 }
 
@@ -159,9 +141,9 @@ pub enum Pointer {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
-    Pointer(Pointer, u16, u16),
-    Drag { from: (u16, u16), to: (u16, u16) },
-    Scroll { at: (u16, u16), dx: i32, dy: i32 },
+    Pointer(Pointer, u32, u32),
+    Drag { from: (u32, u32), to: (u32, u32) },
+    Scroll { at: (u32, u32), dx: i32, dy: i32 },
     Text(String),
     Key(String),
 }
@@ -182,49 +164,26 @@ fn tool(name: &str, args: &str) -> Option<Tool> {
             .ok()
             .filter(|&xy| xy <= 1000)
     };
-    let lines = |key| {
-        i32::try_from(args.get(key)?.as_i64()?)
-            .ok()
-            .filter(|n| (-12..=12).contains(n))
-    };
-    let at = || Some((coord("x")?, coord("y")?));
-    let parsed = match (name, shape) {
-        ("type_text", 1) => Input::Text(text("text", 480)?),
-        ("key", 1) => Input::Key(text("combo", 32)?),
-        ("click" | "double_click" | "right_click" | "move", 2) => {
-            let button = match name {
-                "click" => Pointer::Click,
-                "double_click" => Pointer::DoubleClick,
-                "right_click" => Pointer::RightClick,
-                _ => Pointer::Move,
-            };
-            let (x, y) = at()?;
-            Input::Pointer(button, x, y)
+    match (name, shape) {
+        ("do_task", 1) => Some(Tool::DoTask(text("instruction", 1024)?)),
+        ("point", 3) => Some(Tool::Point {
+            x: coord("x")?,
+            y: coord("y")?,
+            label: text("label", 80)?,
+        }),
+        _ => None,
+    }
+}
+
+pub fn task_narration(turn: u64, status: &'static str) -> String {
+    json!({
+        "type":"response.create",
+        "event_id":format!("piplo-reply-{turn}"),
+        "response":{
+            "tool_choice":"none",
+            "instructions":format!("Briefly narrate only this trusted local task update: {status} Do not add success claims.")
         }
-        ("drag", 4) => Input::Drag {
-            from: at()?,
-            to: (coord("to_x")?, coord("to_y")?),
-        },
-        ("scroll", 4) => {
-            let (dx, dy) = (lines("dx")?, lines("dy")?);
-            if (dx, dy) == (0, 0) {
-                return None;
-            }
-            Input::Scroll { at: at()?, dx, dy }
-        }
-        ("open_app", 1) => return Some(Tool::OpenApp(text("name", 100)?)),
-        ("open_url", 1) => return Some(Tool::OpenUrl(text("url", 480)?)),
-        ("ground_click", 1) => return Some(Tool::GroundClick(text("target", 120)?)),
-        ("point", 3) => {
-            return Some(Tool::Point {
-                x: coord("x")?,
-                y: coord("y")?,
-                label: text("label", 80)?,
-            });
-        }
-        _ => return None,
-    };
-    Some(Tool::Input(parsed))
+    }).to_string()
 }
 
 pub fn tool_result(id: &str, status: &str) -> String {
@@ -543,7 +502,10 @@ mod tests {
     #[test]
     fn voice_session_has_scoped_tools_and_requires_explicit_response_creation() {
         let settings: Value = serde_json::from_str(&configure()).unwrap();
-        assert_eq!(settings["session"]["tools"].as_array().unwrap().len(), 12);
+        let tools = settings["session"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "do_task");
+        assert_eq!(tools[1]["name"], "point");
         assert_eq!(
             settings["session"]["audio"]["input"]["format"]["rate"],
             24_000
@@ -653,11 +615,11 @@ mod tests {
     #[test]
     fn validates_tool_arguments_and_does_not_expose_raw_mutations() {
         assert_eq!(
-            tool("open_app", r#"{"name":"Safari"}"#),
-            Some(Tool::OpenApp("Safari".into()))
+            tool("do_task", r#"{"instruction":"Open Safari"}"#),
+            Some(Tool::DoTask("Open Safari".into()))
         );
         assert_eq!(
-            tool("open_app", r#"{"name":"Safari","approve":true}"#),
+            tool("do_task", r#"{"instruction":"Open Safari","approve":true}"#),
             None
         );
         assert_eq!(
@@ -677,13 +639,13 @@ mod tests {
         }
         assert_eq!(
             event(
-                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"completed","call_id":"1","name":"open_app","arguments":"{\"name\":\"Safari\"}"}}"#
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"completed","call_id":"1","name":"do_task","arguments":"{\"instruction\":\"Open Safari\"}"}}"#
             ),
-            Event::ToolCall("1".into(), Some(Tool::OpenApp("Safari".into())))
+            Event::ToolCall("1".into(), Some(Tool::DoTask("Open Safari".into())))
         );
         assert_eq!(
             event(
-                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","call_id":"1","name":"open_app","arguments":"{\"name\":\"Safari\"}"}}"#
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","status":"incomplete","call_id":"1","name":"do_task","arguments":"{\"instruction\":\"Open Safari\"}"}}"#
             ),
             Event::ToolCall("1".into(), None)
         );
@@ -706,29 +668,23 @@ mod tests {
     }
 
     #[test]
-    fn coordinate_tools_validate_their_entire_argument_shape() {
-        assert_eq!(
-            tool("right_click", r#"{"x":1000,"y":0}"#),
-            Some(Tool::Input(Input::Pointer(Pointer::RightClick, 1000, 0)))
-        );
-        assert_eq!(
-            tool("scroll", r#"{"x":10,"y":20,"dx":0,"dy":-4}"#),
-            Some(Tool::Input(Input::Scroll {
-                at: (10, 20),
-                dx: 0,
-                dy: -4
-            }))
-        );
-        assert_eq!(
-            tool("drag", r#"{"x":0,"y":10,"to_x":20,"to_y":30}"#),
-            Some(Tool::Input(Input::Drag {
-                from: (0, 10),
-                to: (20, 30)
-            }))
-        );
+    fn realtime_can_point_but_cannot_directly_dispatch_input() {
+        assert_eq!(tool("right_click", r#"{"x":1000,"y":0}"#), None);
+        assert_eq!(tool("scroll", r#"{"x":10,"y":20,"dx":0,"dy":-4}"#), None);
+        assert_eq!(tool("drag", r#"{"x":0,"y":10,"to_x":20,"to_y":30}"#), None);
         assert_eq!(tool("scroll", r#"{"x":10,"y":20,"dx":0,"dy":13}"#), None);
         assert_eq!(tool("click", r#"{"x":1001,"y":0}"#), None);
         assert_eq!(tool("click", r#"{"x":500,"y":0,"approve":true}"#), None);
+        assert_eq!(
+            tool("point", r#"{"x":500,"y":0,"label":"Search"}"#),
+            Some(Tool::Point {
+                x: 500,
+                y: 0,
+                label: "Search".into()
+            })
+        );
+        let wire: Value = serde_json::from_str(&task_narration(1, "Typing.")).unwrap();
+        assert_eq!(wire["response"]["tool_choice"], "none");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::{
     ax,
     desktop_call::{self, Action, Dispatched, Pending, Resolved},
-    skydive_input::Prepared,
+    skydive_input::{Frame as InputFrame, Prepared},
     skydive_screen::{Point, Screen},
     voice_io::VoiceIo,
 };
@@ -308,7 +308,9 @@ struct Run {
     speech: Retained<AVSpeechSynthesizer>,
     reply_budget: Option<Reservation>,
     approval: Option<Approval<Effect>>,
-    grounding: Option<Grounding>,
+    grounding: Option<Box<DesktopTask>>,
+    task_narration: Option<&'static str>,
+    last_task_narration: Option<Instant>,
     readback: Option<(Pending, Instant)>,
     screen: Option<Screen>,
     last_frame: Option<Seen>,
@@ -343,38 +345,167 @@ struct Run {
 
 enum Effect {
     Desktop(Action),
-    Input(Box<Prepared>),
+    Input {
+        input: Box<Prepared>,
+        frame: InputFrame,
+        resume: Box<DesktopTask>,
+    },
 }
 
 struct Seen {
-    requested: Instant,
     fingerprint: u64,
     id: String,
     observed: Instant,
-    display: u32,
     bounds: DisplayBounds,
-    jpeg: Vec<u8>,
-    dimensions: (u32, u32),
 }
 
-enum Grounding {
-    Start {
-        target: String,
-        fingerprint: u64,
-    },
-    Running {
-        target: String,
-        fingerprint: u64,
-        job: grounding::Job,
-        started: Instant,
-        _budget: Reservation,
-    },
-    AfterClick {
-        target: String,
-        display: u32,
-        after: Instant,
-        continuation: grounding::Continuation,
-    },
+struct DesktopTask {
+    instruction: String,
+    utterance: String,
+    screen: Screen,
+    continuation: Option<grounding::Continuation>,
+    pending: Option<PendingStep>,
+    steps: usize,
+    started: Instant,
+    step_started: Instant,
+}
+
+struct PendingStep {
+    job: grounding::Job,
+    frame: InputFrame,
+    dimensions: (u32, u32),
+    focus: Option<ax::InputTarget>,
+    _budget: Reservation,
+}
+
+enum TaskUpdate {
+    Action(Box<Prepared>, InputFrame),
+    Done,
+}
+
+const TASK_DONE: &str = "The task model reports completion after checking the screen.";
+
+impl DesktopTask {
+    fn start(instruction: String, utterance: String) -> Result<Box<Self>, &'static str> {
+        if !grounding::valid_instruction(&instruction) || !grounding::valid_instruction(&utterance)
+        {
+            return Err("Invalid task instruction.");
+        }
+        if !ax::trusted(true) {
+            return Err(
+                "Allow Piplo or Terminal in Privacy & Security → Accessibility, then retry.",
+            );
+        }
+        let now = Instant::now();
+        Ok(Box::new(Self {
+            instruction,
+            utterance,
+            screen: Screen::full_resolution()?,
+            continuation: None,
+            pending: None,
+            steps: 0,
+            started: now,
+            step_started: now,
+        }))
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        ledger: &Ledger,
+        cap: u64,
+    ) -> Result<Option<TaskUpdate>, &'static str> {
+        if let Some(pending) = &self.pending {
+            let Some(result) = pending.job.poll() else {
+                return Ok(None);
+            };
+            let Some(pending) = self.pending.take() else {
+                unreachable!()
+            };
+            let update = match result {
+                Ok(grounding::Step::Action { action, next }) => {
+                    if self.steps > grounding::MAX_STEPS {
+                        return Err("Task reached the step limit without verifying completion.");
+                    }
+                    self.continuation = Some(next);
+                    if let Some(action) = action {
+                        if matches!(action, realtime::Input::Key(_) | realtime::Input::Text(_))
+                            && (pending.focus.is_none() || ax::input_target(None) != pending.focus)
+                        {
+                            return Err("Keyboard focus changed during the task. No input sent.");
+                        }
+                        let risk_context = format!("{} {}", self.utterance, self.instruction);
+                        let prepared = Prepared::new(
+                            action,
+                            pending.frame,
+                            &risk_context,
+                            pending.dimensions,
+                        )?;
+                        return Ok(Some(TaskUpdate::Action(Box::new(prepared), pending.frame)));
+                    }
+                    "Checking screen."
+                }
+                Ok(grounding::Step::Done) => {
+                    self.log_step("Checked final screen.");
+                    return Ok(Some(TaskUpdate::Done));
+                }
+                Ok(grounding::Step::Blocked) => {
+                    return Err("The task model stopped without reporting completion.");
+                }
+                Ok(grounding::Step::SafetyCheck) => {
+                    return Err(
+                        "The provider requested a safety check. No unapproved input was sent.",
+                    );
+                }
+                Err(error) => {
+                    eprintln!("Skydive: computer-use request error: {error:?}");
+                    return Err("Computer-use request failed or returned an unsupported action.");
+                }
+            };
+            self.log_step(update);
+            self.step_started = Instant::now();
+            return Ok(None);
+        }
+        let Some(frame) = self.screen.poll(now, Duration::ZERO) else {
+            return Ok(None);
+        };
+        let frame = frame?;
+        let mut budget = cloud_hold(ledger, GROUND_HOLD, cap)?;
+        let job = grounding::Job::start(
+            &self.instruction,
+            &self.utterance,
+            frame.jpeg,
+            frame.dimensions,
+            self.continuation.take(),
+        )
+        .map_err(|_| "Could not start the computer-use request.")?;
+        budget.mark_sent();
+        self.steps += 1;
+        self.pending = Some(PendingStep {
+            job,
+            frame: (frame.display, frame.bounds, frame.fingerprint),
+            dimensions: frame.dimensions,
+            focus: ax::input_target(None),
+            _budget: budget,
+        });
+        Ok(None)
+    }
+
+    fn log_step(&self, label: &'static str) {
+        eprintln!(
+            "Skydive: task step {} {} ms · {label}",
+            self.steps,
+            self.step_started.elapsed().as_millis()
+        );
+    }
+
+    fn log_outcome(&self, outcome: &'static str) {
+        eprintln!(
+            "Skydive: task outcome after {} steps / {} ms · {outcome}",
+            self.steps,
+            self.started.elapsed().as_millis()
+        );
+    }
 }
 
 fn cloud_hold(ledger: &Ledger, amount: u64, cap: u64) -> Result<Reservation, &'static str> {
@@ -402,6 +533,53 @@ fn cloud_hold(ledger: &Ledger, amount: u64, cap: u64) -> Result<Reservation, &'s
             cap,
         )
         .map_err(|_| BUDGET_PAUSED)
+}
+
+pub(super) fn run_task_selftest(instruction: &str) -> Result<(), &'static str> {
+    let ledger = Ledger::open_realtime_user()
+        .map_err(|_| "Quit other Skydive calls before running the task self-test.")?;
+    let cap = realtime::daily_cap(
+        std::env::var("PIPLO_REALTIME_DAILY_CAP_CENTS")
+            .ok()
+            .as_deref(),
+    );
+    let mut task = DesktopTask::start(instruction.into(), instruction.into())?;
+    eprintln!("Skydive: task self-test started; press Control-C to stop.");
+    let result = loop {
+        let update = objc2::rc::autoreleasepool(|_| {
+            match task.poll(Instant::now(), &ledger, cap)? {
+                Some(TaskUpdate::Action(input, frame)) => {
+                    if input.review {
+                        return Err(
+                            "This step requires user approval; the headless runner did not send input.",
+                        );
+                    }
+                    let progress = input.progress;
+                    input.dispatch(|| ax::trusted(false), Some(frame))?;
+                    task.log_step(progress);
+                    task.step_started = Instant::now();
+                    Ok(false)
+                }
+                Some(TaskUpdate::Done) => Ok(true),
+                None => {
+                    NSRunLoop::currentRunLoop().runUntilDate(
+                        &objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.018),
+                    );
+                    Ok(false)
+                }
+            }
+        });
+        match update {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                task.log_step(error);
+                break Err(error);
+            }
+        }
+    };
+    task.log_outcome(result.err().unwrap_or(TASK_DONE));
+    result
 }
 
 fn open_capture() -> Result<(VoiceIo, Drain, bool), &'static str> {
@@ -449,6 +627,8 @@ impl Run {
             reply_budget: None,
             approval: None,
             grounding: None,
+            task_narration: None,
+            last_task_narration: None,
             readback: None,
             screen: None,
             last_frame: None,
@@ -599,6 +779,8 @@ impl Run {
                     self.active_request = None;
                     self.waiting_tool = None;
                     self.grounding = None;
+                    self.task_narration = None;
+                    self.last_task_narration = None;
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
                 Event::SpeechStopped(id) if id == self.item => {
@@ -753,7 +935,18 @@ impl Run {
                 _ => {}
             }
         }
-        if !self.replying && self.socket.at_turn(self.turn) && self.request_queued {
+        let narration = self.task_narration.filter(|_| {
+            !self.user_speaking
+                && self.playback.is_none()
+                && self.jitter.is_none()
+                && self
+                    .last_task_narration
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(4))
+        });
+        if !self.replying
+            && self.socket.at_turn(self.turn)
+            && (self.request_queued || narration.is_some())
+        {
             let Ok(mut budget) = cloud_hold(&self.ledger, REPLY_HOLD, self.budget_cap) else {
                 self.pause_budget(panel);
                 return Ok(());
@@ -763,13 +956,23 @@ impl Run {
             self.replying = true;
             self.reply_turn = self.turn;
             self.interrupted = false;
-            self.request_queued = false;
-            self.request_started = true;
-            self.handled = false;
+            let narration = if self.request_queued {
+                self.request_queued = false;
+                self.request_started = true;
+                self.handled = false;
+                None
+            } else {
+                self.task_narration = None;
+                self.last_task_narration = Some(now);
+                narration
+            };
             self.reply_frame = self.last_frame.as_ref().map(|frame| frame.fingerprint);
             self.reply.clear();
             panel.reply.setStringValue(&ns_string("Piplo: …"));
-            self.socket.send(&realtime::respond_for_turn(self.turn));
+            self.socket.send(&narration.map_or_else(
+                || realtime::respond_for_turn(self.turn),
+                |status| realtime::task_narration(self.turn, status),
+            ));
         }
         if self
             .jitter
@@ -1009,6 +1212,7 @@ impl Run {
         self.active_request = None;
         self.waiting_tool = None;
         self.grounding = None;
+        self.task_narration = None;
         self.interrupted = self.replying;
         if self.ready {
             self.socket.send(realtime::clear_audio());
@@ -1032,40 +1236,24 @@ impl Run {
             self.reply_frame == Some(frame.fingerprint)
                 && now.duration_since(frame.observed) < Duration::from_secs(3)
         });
-        let intent = match tool {
-            Some(Tool::OpenApp(name)) => Intent::OpenApp(name),
-            Some(Tool::OpenUrl(url)) => match desktop_intent::parse(&format!("open {url}")) {
-                Some(Intent::Browse(url)) => Intent::Browse(url),
-                _ => return "Rejected: only valid HTTPS websites are allowed.",
-            },
-            Some(Tool::Input(input)) => {
-                if !ax::trusted(true) {
-                    panel.status.setStringValue(&ns_string(
-                        "Enable Piplo or Terminal in Privacy & Security → Accessibility, then retry the action.",
-                    ));
-                    return "Accessibility permission is required for desktop input.";
+        match tool {
+            Some(Tool::DoTask(instruction)) => {
+                if self.screen.is_none() {
+                    return "Share the display before requesting a desktop task.";
                 }
-                let input = match Prepared::new(input, frame.map(Seen::geometry), utterance) {
-                    Ok(input) => input,
+                match DesktopTask::start(instruction, utterance.to_owned()) {
+                    Ok(task) => {
+                        self.grounding = Some(task);
+                        panel
+                            .status
+                            .setStringValue(&ns_string("Working on the shared display…"));
+                        "Started a desktop task. Piplo will report progress and the outcome separately."
+                    }
                     Err(error) => {
                         panel.status.setStringValue(&ns_string(error));
-                        return error;
+                        error
                     }
-                };
-                return self.review_or_dispatch(panel, now, input);
-            }
-            Some(Tool::GroundClick(target)) => {
-                let Some(frame) = frame else {
-                    return "No fresh matching screen frame for grounding.";
-                };
-                self.grounding = Some(Grounding::Start {
-                    target,
-                    fingerprint: frame.fingerprint,
-                });
-                panel
-                    .status
-                    .setStringValue(&ns_string("Finding the control on the shared display…"));
-                return "Queued a bounded click lookup, not an execution or success.";
+                }
             }
             Some(Tool::Point { x, y, label }) => {
                 let Some(location) = frame.and_then(|frame| frame.bounds.point((x, y))) else {
@@ -1075,16 +1263,14 @@ impl Run {
                     return "Overlay unavailable.";
                 };
                 self.point = Point::show(mtm, location, &label, None, false, now);
-                return if self.point.is_some() {
+                if self.point.is_some() {
                     "Displayed pointing annotation. No click."
                 } else {
                     "Overlay unavailable."
-                };
+                }
             }
-            None => return "Rejected: tool or arguments are not allowed.",
-        };
-        let request_sensitive = sensitive(utterance);
-        self.propose_desktop(panel, now, intent, request_sensitive)
+            None => "Rejected: tool or arguments are not allowed.",
+        }
     }
 
     fn propose_desktop(
@@ -1108,22 +1294,6 @@ impl Run {
                 panel.status.setStringValue(&ns_string(status));
                 "Could not resolve a safe desktop target."
             }
-        }
-    }
-
-    fn review_or_dispatch(
-        &mut self,
-        panel: &ViewState,
-        now: Instant,
-        input: Prepared,
-    ) -> &'static str {
-        let label = input
-            .review
-            .then(|| format!("{}? Say Yes to confirm.", input.description));
-        let effect = Effect::Input(Box::new(input));
-        match label {
-            Some(label) => self.confirm(panel, now, effect, &label),
-            None => self.dispatch(panel, now, effect),
         }
     }
 
@@ -1152,16 +1322,16 @@ impl Run {
                 }
                 Ok(Dispatched::Verified(status)) | Err(status) => status,
             },
-            Effect::Input(input) => {
+            Effect::Input {
+                input,
+                frame,
+                mut resume,
+            } => {
                 let marker = input.marker;
-                let current = self
-                    .last_frame
-                    .as_ref()
-                    .filter(|frame| now.duration_since(frame.observed) < Duration::from_secs(3))
-                    .map(Seen::geometry);
                 let marker_only = input.marker_only;
                 let cue = input.cue.clone();
-                match input.dispatch(fresh, current) {
+                let progress = input.progress;
+                match input.dispatch(fresh, Some(frame)) {
                     Ok(()) => {
                         let previous = self.point.as_ref().map(Point::position);
                         self.point = marker.and_then(|(at, click)| {
@@ -1174,13 +1344,24 @@ impl Run {
                                 now,
                             )
                         });
-                        if marker_only {
+                        let result = if marker_only {
                             "Moved Piplo’s marker only. No mouse input sent."
                         } else {
                             INPUT_SENT
-                        }
+                        };
+                        resume.log_step(progress);
+                        resume.step_started = Instant::now();
+                        self.grounding = Some(resume);
+                        self.task_narration = Some(progress);
+                        result
                     }
-                    Err(error) => error,
+                    Err(error) => {
+                        resume.log_step(error);
+                        resume.log_outcome(error);
+                        self.task_narration =
+                            Some("Task stopped because the target changed or input failed.");
+                        error
+                    }
                 }
             }
         };
@@ -1211,164 +1392,44 @@ impl Run {
     }
 
     fn ground_tick(&mut self, panel: &ViewState, now: Instant) {
-        if !self.socket.at_turn(self.turn) {
+        if !self.socket.at_turn(self.turn) || self.screen.is_none() {
             self.grounding = None;
             return;
         }
-        let Some(state) = self.grounding.take() else {
+        let Some(mut task) = self.grounding.take() else {
             return;
         };
-        let (target, frame, continuation) = match state {
-            Grounding::Start {
-                target,
-                fingerprint,
-            } => {
-                if self.replying {
-                    self.grounding = Some(Grounding::Start {
-                        target,
-                        fingerprint,
-                    });
-                    return;
-                }
-                let Some(frame) = self.last_frame.as_ref().filter(|frame| {
-                    frame.fingerprint == fingerprint
-                        && now.duration_since(frame.observed) < Duration::from_secs(3)
-                }) else {
-                    panel.status.setStringValue(&ns_string(
-                        "The screen changed before grounding. No click.",
-                    ));
-                    return;
+        match task.poll(now, &self.ledger, self.budget_cap) {
+            Ok(None) => self.grounding = Some(task),
+            Ok(Some(TaskUpdate::Action(input, frame))) => {
+                let label = input
+                    .review
+                    .then(|| format!("{}? Say Yes to confirm.", input.description));
+                let effect = Effect::Input {
+                    input,
+                    frame,
+                    resume: task,
                 };
-                (target, frame, None)
-            }
-            Grounding::Running {
-                target,
-                fingerprint,
-                job,
-                started,
-                _budget,
-            } => {
-                let Some(frame) = self.last_frame.as_ref().filter(|frame| {
-                    frame.fingerprint == fingerprint
-                        && now.duration_since(frame.observed) < Duration::from_secs(3)
-                }) else {
-                    panel.status.setStringValue(&ns_string(
-                        "The screen changed during grounding. No further clicks.",
-                    ));
-                    return;
-                };
-                let result = job.poll();
-                if result.is_some() {
-                    eprintln!(
-                        "Skydive: grounding request -> step {} ms",
-                        started.elapsed().as_millis()
+                if let Some(label) = label {
+                    self.confirm(panel, now, effect, &label);
+                    self.task_narration = Some(
+                        "This step needs your approval. Check the panel and say Yes to confirm.",
                     );
+                } else {
+                    self.dispatch(panel, now, effect);
                 }
-                match result {
-                    None => {
-                        self.grounding = Some(Grounding::Running {
-                            target,
-                            fingerprint,
-                            job,
-                            started,
-                            _budget,
-                        })
-                    }
-                    Some(Ok(grounding::Step::Click { at, next })) => {
-                        let display = frame.display;
-                        let Some(utterance) = self.active_request.as_deref() else {
-                            return;
-                        };
-                        if !ax::trusted(true) {
-                            panel.status.setStringValue(&ns_string(
-                                "Enable Accessibility for Piplo to click.",
-                            ));
-                            return;
-                        }
-                        let input = match Prepared::pixel_click(
-                            at,
-                            frame.dimensions,
-                            frame.geometry(),
-                            utterance,
-                        ) {
-                            Ok(input) => input,
-                            Err(error) => {
-                                panel.status.setStringValue(&ns_string(error));
-                                return;
-                            }
-                        };
-                        if self.review_or_dispatch(panel, now, input) == INPUT_SENT {
-                            self.grounding = Some(Grounding::AfterClick {
-                                target,
-                                display,
-                                after: Instant::now(),
-                                continuation: next,
-                            });
-                        }
-                    }
-                    Some(Ok(grounding::Step::Done)) => panel.status.setStringValue(&ns_string(
-                        "Grounding ended after reviewing the screen. The effect is not verified.",
-                    )),
-                    Some(Err(_)) => panel
-                        .status
-                        .setStringValue(&ns_string("Grounding stopped safely. No further clicks.")),
-                }
-                return;
             }
-            Grounding::AfterClick {
-                target,
-                display,
-                after,
-                continuation,
-            } => {
-                if now.duration_since(after) >= Duration::from_secs(5) {
-                    panel.status.setStringValue(&ns_string(
-                        "No fresh matching display after the click. No further clicks.",
-                    ));
-                    return;
-                }
-                let Some(frame) = self
-                    .last_frame
-                    .as_ref()
-                    .filter(|frame| frame.requested >= after)
-                else {
-                    self.grounding = Some(Grounding::AfterClick {
-                        target,
-                        display,
-                        after,
-                        continuation,
-                    });
-                    return;
-                };
-                if frame.display != display {
-                    panel.status.setStringValue(&ns_string(
-                        "The shared display changed. No further clicks.",
-                    ));
-                    return;
-                }
-                (target, frame, Some(continuation))
+            Ok(Some(TaskUpdate::Done)) => {
+                task.log_outcome(TASK_DONE);
+                panel.status.setStringValue(&ns_string(TASK_DONE));
+                self.task_narration = Some(TASK_DONE);
             }
-        };
-        let Ok(mut budget) = cloud_hold(&self.ledger, GROUND_HOLD, self.budget_cap) else {
-            panel.status.setStringValue(&ns_string(
-                "Not enough local cloud budget for grounding. No click.",
-            ));
-            return;
-        };
-        match grounding::Job::start(&target, &frame.jpeg, frame.dimensions, continuation) {
-            Ok(job) => {
-                budget.mark_sent();
-                self.grounding = Some(Grounding::Running {
-                    target,
-                    fingerprint: frame.fingerprint,
-                    job,
-                    started: Instant::now(),
-                    _budget: budget,
-                });
+            Err(error) => {
+                task.log_step(error);
+                task.log_outcome(error);
+                panel.status.setStringValue(&ns_string(error));
+                self.task_narration = Some(error);
             }
-            Err(_) => panel
-                .status
-                .setStringValue(&ns_string("Could not start grounding. No click.")),
         }
     }
 
@@ -1377,6 +1438,7 @@ impl Run {
         self.point = None;
         self.approval = None;
         self.grounding = None;
+        self.task_narration = None;
         if let Some(frame) = self.last_frame.take() {
             self.socket.send(&realtime::delete_item(&frame.id));
         }
@@ -1385,14 +1447,11 @@ impl Run {
     }
 
     fn screen_tick(&mut self, panel: &ViewState, now: Instant) {
-        if !self.ready {
+        if !self.ready || self.grounding.is_some() {
             return;
         }
         let interval = realtime::screen_interval(
-            self.user_speaking
-                || self.replying
-                || self.grounding.is_some()
-                || self.readback.is_some(),
+            self.user_speaking || self.replying || self.readback.is_some(),
         );
         let Some(result) = self
             .screen
@@ -1414,21 +1473,16 @@ impl Run {
             && previous.fingerprint == frame.fingerprint
         {
             previous.observed = now;
-            previous.requested = frame.requested;
             return;
         }
         self.frame_id += 1;
         let id = format!("piplo_screen_{}", self.frame_id);
         if let Some(wire) = realtime::screen_image(&id, &frame.jpeg) {
             if let Some(previous) = self.last_frame.replace(Seen {
-                requested: frame.requested,
                 fingerprint: frame.fingerprint,
                 id,
                 observed: now,
-                display: frame.display,
                 bounds: frame.bounds,
-                jpeg: frame.jpeg,
-                dimensions: frame.dimensions,
             }) {
                 self.socket.send(&realtime::delete_item(&previous.id));
             }
@@ -1439,12 +1493,6 @@ impl Run {
                 .screen_status
                 .setStringValue(&ns_string("Screen frame exceeded the upload limit."));
         }
-    }
-}
-
-impl Seen {
-    fn geometry(&self) -> (u32, DisplayBounds, u64) {
-        (self.display, self.bounds, self.fingerprint)
     }
 }
 

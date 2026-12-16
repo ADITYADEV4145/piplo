@@ -38,7 +38,6 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Frame {
-    pub requested: Instant,
     pub fingerprint: u64,
     pub jpeg: Vec<u8>,
     pub display: u32,
@@ -52,6 +51,7 @@ pub(super) struct Screen {
     request: Option<(Instant, Receiver<CaptureResult>)>,
     next: Instant,
     canceled: Arc<AtomicBool>,
+    native: bool,
 }
 
 impl Screen {
@@ -66,7 +66,14 @@ impl Screen {
             request: None,
             next: Instant::now(),
             canceled: Arc::new(AtomicBool::new(false)),
+            native: false,
         })
+    }
+
+    pub fn full_resolution() -> Result<Self, &'static str> {
+        let mut screen = Self::start()?;
+        screen.native = true;
+        Ok(screen)
     }
 
     pub fn refresh(&mut self) {
@@ -95,7 +102,7 @@ impl Screen {
             self.next = now + interval;
             request(Arc::new(Work {
                 id: cursor_display(),
-                requested: now,
+                native: self.native,
                 canceled: self.canceled.clone(),
                 sender,
             }));
@@ -141,7 +148,7 @@ impl Drop for Screen {
 
 struct Work {
     id: u32,
-    requested: Instant,
+    native: bool,
     canceled: Arc<AtomicBool>,
     sender: SyncSender<CaptureResult>,
 }
@@ -204,12 +211,19 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
             &NSArray::new(),
         );
         let bounds = display_bounds(work.id);
-        let scale = SIDE / bounds.width.max(bounds.height);
+        let scale = if work.native {
+            f64::from(filter.pointPixelScale())
+        } else {
+            SIDE / bounds.width.max(bounds.height)
+        };
         if !scale.is_finite() || scale <= 0. {
             return work.emit(Err("Invalid display size."));
         }
-        let width = (bounds.width * scale).round().clamp(1., SIDE) as usize;
-        let height = (bounds.height * scale).round().clamp(1., SIDE) as usize;
+        let width = (bounds.width * scale).round() as usize;
+        let height = (bounds.height * scale).round() as usize;
+        if width == 0 || height == 0 || width.saturating_mul(height) > 36_000_000 {
+            return work.emit(Err("Display resolution exceeds the screenshot budget."));
+        }
         let config = SCStreamConfiguration::new();
         config.setWidth(width);
         config.setHeight(height);
@@ -225,7 +239,7 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
                 .as_ref()
                 .filter(|_| error.is_null())
                 .ok_or("The main display returned no frame.")
-                .and_then(|sample| encode(sample, width, height, job.id, bounds, job.requested));
+                .and_then(|sample| encode(sample, width, height, job.id, bounds, job.native));
             job.emit(result);
         });
         SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
@@ -242,7 +256,7 @@ fn encode(
     height: usize,
     display: u32,
     bounds: DisplayBounds,
-    requested: Instant,
+    native: bool,
 ) -> CaptureResult {
     let bad = "Unsupported or protected screen frame.";
     // SAFETY: The sample remains live for the entire callback and no native pointer escapes.
@@ -255,7 +269,7 @@ fn encode(
         || CVPixelBufferGetHeight(&image) != height
         || row < width * 4
         || total > CVPixelBufferGetDataSize(&image)
-        || total > 4 * 1024 * 1024
+        || total > 160 * 1024 * 1024
     {
         return Err(bad);
     }
@@ -292,11 +306,10 @@ fn encode(
     )
         .hash(&mut hash);
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 55)
+    JpegEncoder::new_with_quality(&mut jpeg, if native { 75 } else { 55 })
         .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
         .map_err(|_| bad)?;
     Ok(Frame {
-        requested,
         fingerprint: hash.finish(),
         jpeg,
         display,

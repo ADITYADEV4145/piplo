@@ -54,6 +54,10 @@ pub(super) fn skydive_selftest() -> Result<(), &'static str> {
     skydive::run_selftest()
 }
 
+pub(super) fn task_selftest(instruction: &str) -> Result<(), &'static str> {
+    skydive::run_task_selftest(instruction)
+}
+
 fn fixture_process_identity() -> (i32, u64) {
     static IDENTITY: std::sync::OnceLock<(i32, u64)> = std::sync::OnceLock::new();
     *IDENTITY.get_or_init(|| {
