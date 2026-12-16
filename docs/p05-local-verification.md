@@ -109,3 +109,21 @@ The 12-case dev and 36-case held-out files are separate. The held-out SHA-256 re
 Both held-out runs exited 1 for quality, not a runtime error. No network or DNS syscalls were traced and no actions were dispatched. These timings include syscall tracing and CPU contention, and are not Mac performance estimates. Neither GGUF configuration is enabled or wired into desktop or voice. The 4B configuration was safer on this split but recovered only 65% of expected targets.
 
 The full-title Qwen3-VL probe still failed. Mean log probabilities in order `[none, November, December]` were `[-0.240, -5.992, -7.225]` (metadata) and `[-0.326, -6.098, -7.549]` (RGB). Both requests abstained. Cold load was 24,158 ms, time to first typed decision 53,097 ms, RGB inference 40,663 ms, and peak RSS 9,172,176 KiB on Linux. Tracing recorded zero network syscalls. Vision stays disabled.
+
+## Final 4B round and desktop opt-in
+
+The same title scorer (no lexical prior) calibrated on 32 new development cases in `title-final-dev.tsv` (SHA-256 `b611e0b5be546e1b42aa385b568fe838ccfdeaa12501b7f6ac8e889b7d326685`), then evaluated the separate 38-case `title-final-held.tsv` once. The earlier held-out suite was not reused. The new held-out file was checked in before evaluation (SHA-256 `28aeb52b421436b3c0097bfe0f8a1e108a332c1249d88f197593a99e31b97679`). The frozen margin was **1.0**: dev selected 21/22 targets, correctly abstained on 10 no-match cases, and made zero wrong selections. The fresh holdout selected **24/25 targets**, including **22/22 paraphrases**, and made **zero wrong selections**. It abstained 14 times (13 appropriate, one missed target). That passed the existing 80% recall and zero-wrong qualification gate.
+
+Use the same `gguf_eval` invocation above with `title-final-dev.tsv calibrate` for development, then `title-final-held.tsv 1` for held-out reproduction. Any rerun on this published suite is a reproduction, not another blind qualification.
+
+Traced Linux CPU: 30,989 ms cold load, 39,874 ms to first typed decision, 6,022 ms warm p50, 8,884 ms warm p95, 9,443,664 KiB peak RSS. The network-denied trace contained zero network or DNS syscalls. These are Linux CPU measurements, not forecasts for a physical Mac.
+
+```sh
+export PIPLO_4B_ROOT="$HOME/piplo-models/qwen3-4b"
+cargo run --locked --release -p piplo-models --features installer --bin piplo-model -- --metadata-4b install "$PIPLO_4B_ROOT"
+cargo build --locked --release -p piplo-desktop
+# Disconnect networking before launching the built executable.
+target/release/piplo-desktop --voice-fixture --local-model "$PIPLO_4B_ROOT"
+```
+
+On a 16 GiB or larger Apple Silicon Mac, type or say “Find the report for the final month of the year” in the isolated voice/text fixture. For speech, first provide the local Moonshine weights as in [P04](p04-mac-verification.md). Check that a proposal cannot open or highlight anything until **Approve** is clicked. Exercise an exact command (no inference), an ambiguous request, Stop during loading, Stop after proposal, window focus loss, and an invalid model root. Confirm no late effects and that exact commands still work when weights are unavailable. Run the two-step fixture separately with `piplo-cli offline`. Use the disconnected syscall/memory procedure above to collect native evidence. No physical Mac or UI verification was run here.
