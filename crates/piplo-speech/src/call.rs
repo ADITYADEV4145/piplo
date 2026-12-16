@@ -1,5 +1,18 @@
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnsetEffect {
+    Silence,
+    BeginTurn(u64),
+}
+
+pub fn handle_onset(previous: u64, observed: u64, mut apply: impl FnMut(OnsetEffect)) {
+    if previous != observed {
+        apply(OnsetEffect::Silence);
+        apply(OnsetEffect::BeginTurn(observed));
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Reply<T> {
     Ignore,
@@ -75,6 +88,30 @@ impl<T> Call<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barge_in_stops_reply_before_invalidating_work_and_accepting_a_new_turn() {
+        let now = Instant::now();
+        let mut call = Call::new(now, Duration::from_secs(60));
+        call.onset(1, now);
+        let mut playing = true;
+        let mut in_flight = Some(1);
+        handle_onset(1, 1, |_| panic!("duplicate onset must not interrupt"));
+        handle_onset(1, 2, |effect| match effect {
+            OnsetEffect::Silence => {
+                assert_eq!(in_flight, Some(1));
+                playing = false;
+            }
+            OnsetEffect::BeginTurn(id) => {
+                assert!(!playing);
+                assert!(!call.onset(id, now));
+                in_flight = None;
+            }
+        });
+        assert_eq!(in_flight, None);
+        assert_eq!(call.reply(1, "open December", now), Reply::<()>::Ignore);
+        assert_eq!(call.reply(2, "show me November", now), Reply::Request);
+    }
 
     #[test]
     fn only_the_next_fresh_utterance_can_approve_once() {
