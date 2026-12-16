@@ -42,6 +42,22 @@ use std::time::{Duration, Instant};
 
 pub(super) use report_demo::run_report_demo;
 pub(super) use voice_fixture::run_voice_fixture;
+
+fn fixture_process_identity() -> (i32, u64) {
+    static IDENTITY: std::sync::OnceLock<(i32, u64)> = std::sync::OnceLock::new();
+    *IDENTITY.get_or_init(|| {
+        let app = NSRunningApplication::currentApplication();
+        let started = app.launchDate().map_or_else(
+            || {
+                eprintln!("Piplo fixture: LaunchServices has no launch date; using a local process identity.");
+                let unique = objc2_foundation::NSProcessInfo::processInfo().globallyUniqueString();
+                std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), unique.to_string())
+            },
+            |date| date.timeIntervalSince1970().to_bits(),
+        );
+        (std::process::id() as i32, started)
+    })
+}
 pub(super) use {action_fixture::run_action_fixture, fixture::run_fixture};
 
 const ASK_KEY: &str = "PiploAskShortcutPreset";

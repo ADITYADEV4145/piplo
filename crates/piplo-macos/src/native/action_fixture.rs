@@ -10,9 +10,9 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification,
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
-    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScreen, NSScrollView, NSTextField,
-    NSView, NSWindow, NSWindowDidMoveNotification, NSWindowDidResignKeyNotification,
-    NSWindowStyleMask, NSWorkspace, NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSEventType, NSScreen, NSScrollView, NSTextField, NSView, NSWindow,
+    NSWindowDidMoveNotification, NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
@@ -1203,6 +1203,7 @@ pub(super) fn run_hero_drive() -> u8 {
 
 fn run_fixture(mode: FixtureMode, hero: bool) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("Piplo action fixture must run on the main thread.");
         return 1;
     };
     autoreleasepool(|_| {
@@ -1215,6 +1216,9 @@ fn run_fixture(mode: FixtureMode, hero: bool) -> u8 {
         }
         let app = NSApplication::sharedApplication(mtm);
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+            eprintln!(
+                "Piplo action fixture could not activate AppKit. Launch from Terminal in a logged-in macOS desktop session."
+            );
             return 1;
         }
         let frame = rect(0., 0., 580., 340.);
@@ -1277,14 +1281,11 @@ fn run_fixture(mode: FixtureMode, hero: bool) -> u8 {
         let hero_button = hero.then(|| button(&root, "Guide: Approve", 412., 63., mtm));
         approve.setEnabled(false);
         undo.setEnabled(false);
-        let process = NSRunningApplication::currentApplication();
-        let Some(started) = process.launchDate() else {
-            return 1;
-        };
+        let (pid, process_started) = super::fixture_process_identity();
         let scope = Scope {
             window: Window {
-                pid: process.processIdentifier(),
-                process_started: started.timeIntervalSince1970().to_bits(),
+                pid,
+                process_started,
                 id: 0,
             },
             generation: 0,
@@ -1436,6 +1437,11 @@ fn run_fixture(mode: FixtureMode, hero: bool) -> u8 {
             result
         };
         window.orderOut(None);
+        if result != 0 {
+            eprintln!(
+                "Piplo action fixture did not finish verification. Run it again and complete the staged report action before closing."
+            );
+        }
         result
     })
 }

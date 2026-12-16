@@ -6,9 +6,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSControl, NSEvent,
-    NSEventType, NSRunningApplication, NSTextField, NSView, NSWindow,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceWillSleepNotification,
+    NSEventType, NSTextField, NSView, NSWindow, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceWillSleepNotification,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_foundation::{
@@ -683,11 +682,15 @@ impl Controller {
 
 pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("Piplo voice fixture must run on the main thread.");
         return 1;
     };
     autoreleasepool(|_| {
         let app = NSApplication::sharedApplication(mtm);
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+            eprintln!(
+                "Piplo voice fixture could not activate AppKit. Launch from Terminal in a logged-in macOS desktop session."
+            );
             return 1;
         }
         let frame = rect(520., 370.);
@@ -726,18 +729,18 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
         window.center();
         window.makeKeyAndOrderFront(None);
         app.activate();
-        let process = NSRunningApplication::currentApplication();
+        let (pid, process_started) = super::fixture_process_identity();
         let id = u32::try_from(window.windowNumber()).unwrap_or_default();
-        let Some(started) = process.launchDate() else {
-            return 1;
-        };
         if id == 0 {
+            eprintln!(
+                "Piplo voice fixture did not get a WindowServer window ID. Launch from a logged-in macOS desktop session."
+            );
             return 1;
         }
         let scope = Scope {
             window: Window {
-                pid: process.processIdentifier(),
-                process_started: started.timeIntervalSince1970().to_bits(),
+                pid,
+                process_started,
                 id,
             },
             generation: 1,
