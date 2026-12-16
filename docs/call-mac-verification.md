@@ -1,13 +1,14 @@
 # Hands-free Call mode on macOS
 
-Set up local Moonshine weights using the [voice setup](p04-mac-verification.md). From a logged-in Mac desktop session:
+From a logged-in Mac desktop session:
 
 ```sh
 cargo build --release --locked -p piplo-desktop
-export PIPLO_MOONSHINE_DIR=/absolute/path/to/moonshine-tiny
 ./target/release/piplo-desktop --mic-check 15
 ./target/release/piplo-desktop --call
 ```
+
+Call and `--mic-check` prefer Apple's on-device recognition, with no Piplo model download. Allow **Speech Recognition** on first dictation. The default language is the Mac's configured language; set `PIPLO_DICTATION_LOCALE=hi-IN` (or another supported locale) to switch, without translation. Availability depends on the device and language assets installed by macOS. The [optional Moonshine Tiny model](p04-mac-verification.md) is a fallback when `PIPLO_MOONSHINE_DIR` is set, or can be forced with `PIPLO_DICTATION=moonshine`. No Whisper weights are bundled or required.
 
 Speak into the microphone during `--mic-check`. It reports the capture backend, RMS and sample counts, VAD onsets and endpoints, and final transcripts. Use your voice or another device as the speech source: the voice processor may suppress audio played through the Mac's own speakers. If there is no sample count, check the selected Sound input and the **Privacy & Security → Microphone** grant for Piplo or the terminal that launched it. The Call window shows input level and the most recent transcript; terminal stderr includes recognized text and intent. Do not share a diagnostic transcript that contains private speech.
 

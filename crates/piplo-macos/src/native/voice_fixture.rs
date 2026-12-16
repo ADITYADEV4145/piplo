@@ -1,6 +1,7 @@
 use super::cloud_planner::CloudPlanner;
 use super::desktop_call::{self, Dispatched, Resolved};
 use super::local_planner::LocalPlanner;
+use super::speech_native::AppleSpeech;
 use super::voice_io::VoiceIo;
 use crate::desktop_intent;
 use block2::RcBlock;
@@ -73,14 +74,72 @@ struct CaptureState {
     samples: AtomicU64,
 }
 
-fn decode(path: PathBuf) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
+enum LocalSpeech {
+    Apple {
+        engine: AppleSpeech,
+        fallback: Option<PathBuf>,
+    },
+    Moonshine(Box<Moonshine>),
+}
+
+impl LocalSpeech {
+    fn open(prefer_apple: bool, fallback: Option<PathBuf>) -> Result<Self, String> {
+        if prefer_apple && std::env::var("PIPLO_DICTATION").as_deref() != Ok("moonshine") {
+            let locale = std::env::var("PIPLO_DICTATION_LOCALE").ok();
+            match AppleSpeech::new(locale.as_deref()) {
+                Ok(engine) => return Ok(Self::Apple { engine, fallback }),
+                Err(error) if fallback.is_none() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        let path =
+            fallback.ok_or("Set PIPLO_MOONSHINE_DIR to use the optional Moonshine model.")?;
+        Moonshine::load(&path).map(|model| Self::Moonshine(Box::new(model)))
+    }
+
+    fn recognize(
+        &mut self,
+        job: &Job,
+        valid: &impl Fn() -> bool,
+    ) -> Option<Result<String, String>> {
+        match self {
+            Self::Apple { engine, fallback } => {
+                if job.phase != DecodePhase::End {
+                    return None;
+                }
+                let result = engine.decode(&job.audio, valid);
+                if result.is_err()
+                    && valid()
+                    && let Some(path) = fallback.take()
+                    && let Ok(model) = Moonshine::load(&path)
+                {
+                    *self = Self::Moonshine(Box::new(model));
+                    return self.recognize(job, valid);
+                }
+                Some(result)
+            }
+            Self::Moonshine(model) => Some(match job.phase {
+                DecodePhase::End => model.decode_endpoint(&job.audio),
+                DecodePhase::Candidate => model.decode_candidate(&job.audio),
+                DecodePhase::Partial => model.decode(&job.audio),
+            }),
+        }
+    }
+}
+
+fn decode(
+    prefer_apple: bool,
+    fallback: Option<PathBuf>,
+) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
     let jobs: Decoder = Arc::new(Mutex::new(None));
     let inbox = jobs.clone();
     let (ready, readiness) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let Ok(model) = Moonshine::load(&path).inspect_err(|e| {
-            let _ = ready.send(Err(e.clone()));
-        }) else {
+        let Ok(mut model) = autoreleasepool(|_| LocalSpeech::open(prefer_apple, fallback))
+            .inspect_err(|e| {
+                let _ = ready.send(Err(e.clone()));
+            })
+        else {
             return;
         };
         if ready.send(Ok(())).is_err() {
@@ -96,31 +155,28 @@ fn decode(path: PathBuf) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
                 job.shared.signal.load(Ordering::Acquire) != STOP
                     && job.shared.onset.load(Ordering::Acquire) == job.utterance
             };
-            if valid() {
-                let result = match job.phase {
-                    DecodePhase::End => model.decode_endpoint(&job.audio),
-                    DecodePhase::Candidate => model.decode_candidate(&job.audio),
-                    DecodePhase::Partial => model.decode(&job.audio),
-                };
-                if valid() {
-                    match result {
-                        Ok(text)
-                            if job.phase == DecodePhase::End
-                                || (job.phase == DecodePhase::Candidate
-                                    && complete_endpoint(&text)) =>
-                        {
-                            job.shared.accepted.store(job.utterance, Ordering::Release);
-                            *job.shared.committed.lock().expect("speech reply") =
-                                Some((job.utterance, job.last_voice, text));
-                        }
-                        Ok(text) => {
-                            *job.shared.partial.lock().expect("speech reply") =
-                                Some((job.utterance, text));
-                        }
-                        Err(error) => {
-                            *job.shared.error.lock().expect("speech reply") = Some(error);
-                            job.shared.signal.store(STOP, Ordering::Release);
-                        }
+            if valid()
+                && let Some(result) = model.recognize(&job, &valid)
+                && valid()
+            {
+                match result {
+                    Ok(text) if text.trim().is_empty() => {}
+                    Ok(text)
+                        if job.phase == DecodePhase::End
+                            || (job.phase == DecodePhase::Candidate
+                                && complete_endpoint(&text)) =>
+                    {
+                        job.shared.accepted.store(job.utterance, Ordering::Release);
+                        *job.shared.committed.lock().expect("speech reply") =
+                            Some((job.utterance, job.last_voice, text));
+                    }
+                    Ok(text) => {
+                        *job.shared.partial.lock().expect("speech reply") =
+                            Some((job.utterance, text));
+                    }
+                    Err(error) => {
+                        *job.shared.error.lock().expect("speech reply") = Some(error);
+                        job.shared.signal.store(STOP, Ordering::Release);
                     }
                 }
             }
@@ -506,9 +562,9 @@ impl State {
             .cloned()
         else {
             self.error(if self.readiness.is_some() {
-                "Moonshine is loading. Wait for the ready message and start again."
+                "Local dictation is loading. Wait for the ready message and start again."
             } else {
-                "Local speech recognition unavailable. Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory and relaunch."
+                "Local dictation unavailable. Check the speech settings, or configure the optional Moonshine model."
             });
             return;
         };
@@ -809,7 +865,7 @@ impl State {
                 Ok(Ok(())) => {
                     self.readiness = None;
                     self.message(if self.call_idle.is_some() {
-                        "Local Moonshine ready. Start a call with Command-Shift-K."
+                        "Local dictation ready. Start a call with Command-Shift-K."
                     } else {
                         "Local Moonshine ready. Hold to talk or type."
                     });
@@ -817,12 +873,12 @@ impl State {
                 Ok(Err(error)) => {
                     self.readiness = None;
                     self.decoder = None;
-                    self.error(&format!("Moonshine could not load: {error}"));
+                    self.error(&format!("Local dictation could not start: {error}"));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.readiness = None;
                     self.decoder = None;
-                    self.error("Moonshine model worker exited before loading.");
+                    self.error("Local dictation worker exited before loading.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1264,14 +1320,13 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
             },
             generation: 1,
         };
-        let (decoder, readiness) =
-            std::env::var_os("PIPLO_MOONSHINE_DIR").map_or((None, None), |dir| {
-                let (decoder, readiness) = decode(PathBuf::from(dir));
-                (Some(decoder), Some(readiness))
-            });
-        if call_idle.is_some() && decoder.is_none() {
-            log_error("Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory.");
-        }
+        let moonshine = std::env::var_os("PIPLO_MOONSHINE_DIR").map(PathBuf::from);
+        let (decoder, readiness) = if call_idle.is_some() || moonshine.is_some() {
+            let (decoder, readiness) = decode(call_idle.is_some(), moonshine);
+            (Some(decoder), Some(readiness))
+        } else {
+            (None, None)
+        };
         let state = State {
             window: window.clone(),
             field: field.clone(),
@@ -1434,12 +1489,11 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
 }
 
 pub(crate) fn mic_check(seconds: u64) -> Result<(), String> {
-    let dir = std::env::var_os("PIPLO_MOONSHINE_DIR")
-        .ok_or("Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory.")?;
-    let (decoder, ready) = decode(PathBuf::from(dir));
+    let dir = std::env::var_os("PIPLO_MOONSHINE_DIR").map(PathBuf::from);
+    let (decoder, ready) = decode(true, dir);
     ready
         .recv()
-        .map_err(|_| "Moonshine model worker exited.")??;
+        .map_err(|_| "Local dictation worker exited.")??;
     // SAFETY: The media type is an Apple constant; the asynchronous block owns its sender.
     unsafe {
         let audio = AVMediaTypeAudio.ok_or("macOS audio media type unavailable.")?;

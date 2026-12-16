@@ -17,6 +17,7 @@ mod shortcuts;
 mod skydive;
 mod skydive_input;
 mod skydive_screen;
+mod speech_native;
 mod voice_fixture;
 mod voice_io;
 

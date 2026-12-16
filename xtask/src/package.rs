@@ -22,7 +22,8 @@ fn plist(version: &str) -> String {
     <key>CFBundleVersion</key><string>{version}</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>Piplo listens only when you enable voice input in the voice fixture.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Piplo listens only when you turn on the microphone.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Piplo uses Apple on-device recognition for offline dictation.</string>
 </dict>
 </plist>
 "#
@@ -141,5 +142,6 @@ mod tests {
         assert!(plist.contains("<key>CFBundleShortVersionString</key><string>1.2.3</string>"));
         assert!(plist.contains("<key>LSMinimumSystemVersion</key><string>14.0</string>"));
         assert!(plist.contains("<key>NSMicrophoneUsageDescription</key>"));
+        assert!(plist.contains("<key>NSSpeechRecognitionUsageDescription</key>"));
     }
 }

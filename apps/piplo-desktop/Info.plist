@@ -5,6 +5,8 @@
   <key>CFBundleIdentifier</key>
   <string>org.piplo.desktop</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Piplo transcribes the synthetic report fixture locally only when you activate the microphone.</string>
+  <string>Piplo listens only when you turn on the microphone.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Piplo uses Apple on-device recognition for offline dictation.</string>
 </dict>
 </plist>
