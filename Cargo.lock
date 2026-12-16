@@ -4729,6 +4729,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "piplo-models"
+version = "0.1.0"
+
+[[package]]
 name = "piplo-perception"
 version = "0.1.0"
 
