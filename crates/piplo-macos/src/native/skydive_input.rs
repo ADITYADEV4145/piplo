@@ -29,6 +29,31 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub fn new(input: Input, frame: Option<Frame>, user: &str) -> Result<Self, &'static str> {
+        Self::in_space(input, frame, user, None)
+    }
+
+    pub fn pixel_click(
+        at: (u32, u32),
+        dimensions: (u32, u32),
+        frame: Frame,
+        user: &str,
+    ) -> Result<Self, &'static str> {
+        let x = u16::try_from(at.0).map_err(|_| "Invalid display coordinate.")?;
+        let y = u16::try_from(at.1).map_err(|_| "Invalid display coordinate.")?;
+        Self::in_space(
+            Input::Pointer(Pointer::Click, x, y),
+            Some(frame),
+            user,
+            Some(dimensions),
+        )
+    }
+
+    fn in_space(
+        input: Input,
+        frame: Option<Frame>,
+        user: &str,
+        pixels: Option<(u32, u32)>,
+    ) -> Result<Self, &'static str> {
         let frame = if matches!(&input, Input::Text(_) | Input::Key(_)) {
             None
         } else {
@@ -36,9 +61,12 @@ impl Prepared {
                 "Share the display and request that action again; no fresh matching frame.",
             )?)
         };
-        let map = |pos| {
+        let map = |pos: (u16, u16)| {
             frame
-                .and_then(|(_, bounds, _)| bounds.point(pos))
+                .and_then(|(_, bounds, _)| match pixels {
+                    Some(size) => bounds.pixel_point((u32::from(pos.0), u32::from(pos.1)), size),
+                    None => bounds.point(pos),
+                })
                 .ok_or("Invalid display coordinate.")
         };
         let mut events = Vec::new();

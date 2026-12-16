@@ -7,21 +7,36 @@ pub(crate) struct DisplayBounds {
 }
 
 impl DisplayBounds {
+    pub(crate) fn pixel_point(
+        self,
+        (x, y): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Option<(f64, f64)> {
+        if x >= width || y >= height || !self.valid() {
+            return None;
+        }
+        Some((
+            self.x + (f64::from(x) + 0.5) * self.width / f64::from(width),
+            self.y + (f64::from(y) + 0.5) * self.height / f64::from(height),
+        ))
+    }
+
     pub(crate) fn point(self, (x, y): (u16, u16)) -> Option<(f64, f64)> {
-        if x > 1000
-            || y > 1000
-            || self.width < 1.
-            || self.height < 1.
-            || ![self.x, self.y, self.width, self.height]
-                .into_iter()
-                .all(f64::is_finite)
-        {
+        if x > 1000 || y > 1000 || !self.valid() {
             return None;
         }
         let map = |origin: f64, size: f64, coordinate| {
             origin + (f64::from(coordinate) * size / 1000.).min(size - 1.)
         };
         Some((map(self.x, self.width, x), map(self.y, self.height, y)))
+    }
+
+    fn valid(self) -> bool {
+        self.width >= 1.
+            && self.height >= 1.
+            && [self.x, self.y, self.width, self.height]
+                .into_iter()
+                .all(f64::is_finite)
     }
 }
 
@@ -103,6 +118,26 @@ mod tests {
         assert_eq!(display.point((0, 0)), Some((-1920., -400.)));
         assert_eq!(display.point((1000, 1000)), Some((-1., 679.)));
         assert_eq!(display.point((1001, 0)), None);
+    }
+
+    #[test]
+    fn maps_pixel_centers_without_normalization_or_rounding() {
+        let display = DisplayBounds {
+            x: -1920.,
+            y: -400.,
+            width: 1920.,
+            height: 1080.,
+        };
+        assert_eq!(
+            display.pixel_point((1921, 1080), (3840, 2160)),
+            Some((-959.25, 140.25))
+        );
+        assert_eq!(
+            display.pixel_point((3839, 2159), (3840, 2160)),
+            Some((-0.25, 679.75))
+        );
+        assert_eq!(display.pixel_point((3840, 2159), (3840, 2160)), None);
+        assert_eq!(display.pixel_point((0, 0), (0, 0)), None);
     }
 
     #[test]

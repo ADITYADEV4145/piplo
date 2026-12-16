@@ -14,7 +14,7 @@ const MAX_JPEG: usize = 256 * 1024;
 pub const MAX_CLICKS: usize = 2;
 
 pub enum Step {
-    Click { at: (u16, u16), next: Continuation },
+    Click { at: (u32, u32), next: Continuation },
     Done,
 }
 
@@ -57,7 +57,7 @@ impl Job {
             input.extend([call, screenshot]);
         } else {
             input.push(json!({"role":"user","content":[
-                {"type":"input_text","text":target},
+                {"type":"input_text","text":format!("Screenshot dimensions: {} × {} pixels. Use coordinates in this image. Task: {target}", dimensions.0, dimensions.1)},
                 {"type":"input_image","detail":"original","image_url":image_url}
             ]}));
         }
@@ -164,9 +164,8 @@ fn parse_step(
         return None;
     }
     let coordinate = |key: &str, size: u32| {
-        let pixel = action[key].as_u64()?;
-        let size = u64::from(size);
-        (pixel < size).then(|| ((pixel * 1000 + size / 2) / size) as u16)
+        let pixel = u32::try_from(action[key].as_u64()?).ok()?;
+        (pixel < size).then_some(pixel)
     };
     Some(Step::Click {
         at: (coordinate("x", width)?, coordinate("y", height)?),
@@ -192,7 +191,7 @@ mod tests {
                 Some(Step::Click { at, .. }) => Some(at),
                 _ => None,
             };
-        assert_eq!(parse(response(json!([click]), json!([]))), Some((500, 250)));
+        assert_eq!(parse(response(json!([click]), json!([]))), Some((320, 90)));
         assert_eq!(parse(response(json!([click, click]), json!([]))), None);
         assert_eq!(
             parse(response(json!([click]), json!([{"id":"review"}]))),

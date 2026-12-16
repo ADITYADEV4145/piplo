@@ -30,7 +30,7 @@ use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
     Keychain, Provider, grounding,
     ledger::{Ledger, Rate, Reservation, Unit, Usage},
-    realtime::{self, Approval, Event, Input, Pointer, Tool},
+    realtime::{self, Approval, Event, Tool},
 };
 use std::{
     cell::RefCell,
@@ -1042,11 +1042,7 @@ impl Run {
                         return error;
                     }
                 };
-                if input.review {
-                    let label = format!("{}? Say Yes to confirm.", input.description);
-                    return self.confirm(panel, now, Effect::Input(Box::new(input)), &label);
-                }
-                return self.dispatch(panel, now, Effect::Input(Box::new(input)));
+                return self.review_or_dispatch(panel, now, input);
             }
             Some(Tool::GroundClick(target)) => {
                 let Some(frame) = frame else {
@@ -1091,6 +1087,22 @@ impl Run {
                 panel.status.setStringValue(&ns_string(status));
                 "Could not resolve a safe desktop target."
             }
+        }
+    }
+
+    fn review_or_dispatch(
+        &mut self,
+        panel: &ViewState,
+        now: Instant,
+        input: Prepared,
+    ) -> &'static str {
+        let label = input
+            .review
+            .then(|| format!("{}? Say Yes to confirm.", input.description));
+        let effect = Effect::Input(Box::new(input));
+        match label {
+            Some(label) => self.confirm(panel, now, effect, &label),
+            None => self.dispatch(panel, now, effect),
         }
     }
 
@@ -1219,15 +1231,30 @@ impl Run {
                             _budget,
                         })
                     }
-                    Some(Ok(grounding::Step::Click { at: (x, y), next })) => {
+                    Some(Ok(grounding::Step::Click { at, next })) => {
                         let display = frame.display;
-                        self.reply_frame = Some(fingerprint);
-                        if self.propose(
-                            panel,
-                            now,
-                            Some(Tool::Input(Input::Pointer(Pointer::Click, x, y))),
-                        ) == INPUT_SENT
-                        {
+                        let Some(utterance) = self.active_request.as_deref() else {
+                            return;
+                        };
+                        if !ax::trusted(true) {
+                            panel.status.setStringValue(&ns_string(
+                                "Enable Accessibility for Piplo to click.",
+                            ));
+                            return;
+                        }
+                        let input = match Prepared::pixel_click(
+                            at,
+                            frame.dimensions,
+                            frame.geometry(),
+                            utterance,
+                        ) {
+                            Ok(input) => input,
+                            Err(error) => {
+                                panel.status.setStringValue(&ns_string(error));
+                                return;
+                            }
+                        };
+                        if self.review_or_dispatch(panel, now, input) == INPUT_SENT {
                             self.grounding = Some(Grounding::AfterClick {
                                 target,
                                 display,
