@@ -17,16 +17,24 @@ pub trait Credentials {
 
 pub struct Keychain;
 
+impl Keychain {
+    #[cfg(target_os = "macos")]
+    pub fn key_with_status(&self, provider: Provider) -> Result<Vec<u8>, i32> {
+        let account = match provider {
+            Provider::Jev => "jev",
+            Provider::OpenAi => "openai",
+            Provider::LunaFixture => return Err(-25300),
+        };
+        security_framework::passwords::get_generic_password("org.piplo.inference", account)
+            .map_err(|error| error.code())
+    }
+}
+
 impl Credentials for Keychain {
     fn key(&self, provider: Provider) -> Result<Vec<u8>, Error> {
         #[cfg(target_os = "macos")]
         {
-            let account = match provider {
-                Provider::Jev => "jev",
-                Provider::OpenAi => "openai",
-                Provider::LunaFixture => return Err(Error::CredentialUnavailable),
-            };
-            security_framework::passwords::get_generic_password("org.piplo.inference", account)
+            self.key_with_status(provider)
                 .map_err(|_| Error::CredentialUnavailable)
         }
         #[cfg(not(target_os = "macos"))]

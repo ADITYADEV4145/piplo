@@ -26,7 +26,7 @@ use objc2_foundation::{
 };
 use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
-    Credentials, Keychain, Provider, grounding,
+    Keychain, Provider, grounding,
     ledger::{Caps, Ledger, Rate, Reservation, Unit, Usage},
     realtime::{self, Approval, Event, Input, Pointer, Tool},
 };
@@ -40,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const FRAME: usize = realtime::SAMPLE_RATE as usize / 25;
+const FRAME: usize = realtime::AUDIO_FRAME;
 const REPLY_HOLD: u64 = 80_000_000;
 const MIC_HOLD: u64 = 15_000_000;
 const GROUND_HOLD: u64 = 12_000_000;
@@ -90,9 +90,16 @@ impl Socket {
         let url = NSURL::URLWithString(&ns_string(realtime::ENDPOINT))
             .ok_or("Invalid Realtime endpoint.")?;
         let request = NSMutableURLRequest::requestWithURL(&url);
-        let mut key = Keychain
-            .key(Provider::OpenAi)
-            .map_err(|_| "No OpenAI credential in Piplo's Keychain account.")?;
+        let mut key = Keychain.key_with_status(Provider::OpenAi).map_err(|status| {
+            let reason = match status {
+                -25300 => "OpenAI Keychain item not found.",
+                -128 | -25293 => "OpenAI Keychain access cancelled or denied.",
+                -25308 => "OpenAI Keychain interaction not allowed. Unlock the login keychain and retry.",
+                _ => "Could not read the OpenAI Keychain item.",
+            };
+            eprintln!("Skydive: {reason} OSStatus={status}");
+            reason
+        })?;
         let auth = std::str::from_utf8(&key)
             .ok()
             .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
@@ -227,6 +234,8 @@ struct Run {
     ready: bool,
     processed: bool,
     pcm: Vec<i16>,
+    connecting_audio: realtime::ConnectingAudio,
+    overflows: u64,
     resampler: Resampler,
     wave: Waveform,
     replying: bool,
@@ -301,20 +310,20 @@ impl Run {
                 _ => return Err("Allow Piplo or Terminal in Privacy & Security → Microphone."),
             }
         }
+        let ledger = Ledger::open_user().map_err(|_| "Cloud spend ledger unavailable.")?;
+        let mic_budget = cloud_hold(&ledger, MIC_HOLD)?;
+        let socket = Socket::connect()?;
         let (mic, drain, processed) = match VoiceIo::start() {
             Ok((mic, drain)) => (mic, drain, true),
             Err(error) => {
                 eprintln!("Skydive: voice processing unavailable: {error}");
                 let (mic, drain) = VoiceIo::open(false).map_err(|error| {
-                    eprintln!("Skydive: plain capture failed: {error}");
+                    eprintln!("Skydive: microphone capture start failed: {error}");
                     "Could not open the default microphone and speaker."
                 })?;
                 (mic, drain, false)
             }
         };
-        let ledger = Ledger::open_user().map_err(|_| "Cloud spend ledger unavailable.")?;
-        let mic_budget = cloud_hold(&ledger, MIC_HOLD)?;
-        let socket = Socket::connect()?;
         let now = Instant::now();
         Ok(Self {
             socket,
@@ -341,6 +350,8 @@ impl Run {
             ready: false,
             processed,
             pcm: Vec::with_capacity(FRAME),
+            connecting_audio: realtime::ConnectingAudio::default(),
+            overflows: 0,
             resampler: Resampler::at_rate(realtime::SAMPLE_RATE),
             wave: Waveform::default(),
             replying: false,
@@ -362,9 +373,7 @@ impl Run {
             self.mic_budget = cloud_hold(&self.ledger, MIC_HOLD)?;
             self.lease_end = now + MIC_LEASE;
         }
-        if !self.mic.healthy() || self.drain.overflowed() != 0 {
-            return Err("Microphone disconnected or audio overflowed. Microphone off.");
-        }
+        self.audio_tick(panel, now)?;
         if let Some(point) = &mut self.point {
             if now >= point.until {
                 self.point = None;
@@ -378,7 +387,9 @@ impl Run {
                 Event::Ready => {
                     eprintln!("Skydive: realtime session ready");
                     self.ready = true;
-                    self.last_input = now;
+                    for frame in self.connecting_audio.take() {
+                        self.socket.send(&realtime::append(&frame));
+                    }
                     panel.status.setStringValue(&ns_string(if self.processed {
                         "MIC ON · Listening · Barge-in available"
                     } else {
@@ -521,7 +532,27 @@ impl Run {
         {
             self.playback = None;
         }
-        if !self.ready || (!self.processed && (self.replying || self.playback.is_some())) {
+        Ok(())
+    }
+
+    fn audio_tick(&mut self, panel: &ViewState, now: Instant) -> Result<(), &'static str> {
+        if !self.mic.running() {
+            return Err("Microphone disconnected or audio engine stopped. Microphone off.");
+        }
+        if self.mic.capture_failed() {
+            return Err("Microphone capture format or timestamp became invalid. Microphone off.");
+        }
+        let overflows = self.drain.overflowed();
+        if overflows != self.overflows {
+            eprintln!(
+                "Skydive: microphone queue overflow; discarded {} samples and resumed capture",
+                overflows.saturating_sub(self.overflows)
+            );
+            self.overflows = overflows;
+            self.drain.clear();
+            self.reset_audio();
+        }
+        if !self.processed && (self.replying || self.playback.is_some()) {
             self.drain.clear();
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
@@ -537,11 +568,15 @@ impl Run {
                 self.wave.push(pcm);
                 self.pcm.push((pcm * 32768.).round() as i16);
                 if self.pcm.len() == FRAME {
-                    self.socket.send(&realtime::append(&self.pcm));
+                    if self.ready {
+                        self.socket.send(&realtime::append(&self.pcm));
+                    } else if let Ok(frame) = self.pcm.as_slice().try_into() {
+                        self.connecting_audio.keep(frame);
+                    }
                     self.pcm.clear();
                 }
             }) {
-                return Err("Microphone timing changed. Microphone off.");
+                self.reset_audio();
             }
         }
         if now.duration_since(self.last_input) >= Duration::from_secs(3) {
@@ -556,6 +591,21 @@ impl Run {
             .collect();
         panel.wave.setStringValue(&ns_string(&wave));
         Ok(())
+    }
+
+    fn reset_audio(&mut self) {
+        self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
+        self.pcm.clear();
+        let _ = self.connecting_audio.take();
+        self.approval = None;
+        self.item.clear();
+        self.request = None;
+        self.ground_request = None;
+        self.ground_job = None;
+        self.interrupted = self.replying;
+        if self.ready {
+            self.socket.send(realtime::clear_audio());
+        }
     }
 
     fn propose(&mut self, panel: &ViewState, now: Instant, tool: Option<Tool>) -> &'static str {

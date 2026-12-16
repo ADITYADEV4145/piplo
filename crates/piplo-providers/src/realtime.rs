@@ -2,11 +2,33 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1";
 pub const SAMPLE_RATE: u32 = 24_000;
+pub const AUDIO_FRAME: usize = SAMPLE_RATE as usize / 25;
 pub const IDLE: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+pub struct ConnectingAudio(VecDeque<[i16; AUDIO_FRAME]>);
+
+impl ConnectingAudio {
+    pub fn keep(&mut self, frame: [i16; AUDIO_FRAME]) {
+        if self.0.len() >= 4 {
+            self.0.pop_front();
+        }
+        self.0.push_back(frame);
+    }
+
+    pub fn take(&mut self) -> impl Iterator<Item = [i16; AUDIO_FRAME]> + '_ {
+        self.0.drain(..)
+    }
+}
+
+pub fn clear_audio() -> &'static str {
+    r#"{"type":"input_audio_buffer.clear"}"#
+}
 
 pub struct Activity(Instant);
 
@@ -495,6 +517,19 @@ mod tests {
         assert_eq!(tool("scroll", r#"{"x":10,"y":20,"dx":0,"dy":13}"#), None);
         assert_eq!(tool("click", r#"{"x":1001,"y":0}"#), None);
         assert_eq!(tool("click", r#"{"x":500,"y":0,"approve":true}"#), None);
+    }
+
+    #[test]
+    fn connecting_audio_keeps_only_recent_frames_and_drains_in_order() {
+        let mut buffer = ConnectingAudio::default();
+        for i in 0..10 {
+            buffer.keep([i; AUDIO_FRAME]);
+        }
+        assert_eq!(
+            buffer.take().map(|frame| frame[0]).collect::<Vec<_>>(),
+            [6, 7, 8, 9]
+        );
+        assert!(buffer.take().next().is_none());
     }
 
     #[test]

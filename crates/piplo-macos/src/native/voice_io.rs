@@ -144,8 +144,16 @@ impl VoiceIo {
     }
 
     pub(super) fn healthy(&self) -> bool {
+        !self.capture_failed() && self.running()
+    }
+
+    pub(super) fn capture_failed(&self) -> bool {
+        self.input_failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn running(&self) -> bool {
         // SAFETY: The caller owns the graph on this thread.
-        !self.input_failed.load(Ordering::Acquire) && unsafe { self.engine.isRunning() }
+        unsafe { self.engine.isRunning() }
     }
 
     pub(super) fn speak(&mut self, speech: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
