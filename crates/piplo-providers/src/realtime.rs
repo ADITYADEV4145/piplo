@@ -10,6 +10,21 @@ pub const SAMPLE_RATE: u32 = 24_000;
 pub const AUDIO_FRAME: usize = SAMPLE_RATE as usize / 25;
 pub const IDLE: Duration = Duration::from_secs(300);
 
+#[derive(Default)]
+pub struct ReconnectBackoff(u8);
+
+impl ReconnectBackoff {
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = Duration::from_secs((1_u64 << self.0).min(15));
+        self.0 = (self.0 + 1).min(4);
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
 pub fn daily_cap(cents: Option<&str>) -> u64 {
     cents
         .and_then(|value| value.parse::<u32>().ok())
@@ -418,6 +433,19 @@ mod tests {
             event(r#"{"type":"response.done","response":{"status":"cancelled"}}"#),
             Event::ReplyDone(None, true)
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded_and_resets_on_success() {
+        let mut retry = ReconnectBackoff::default();
+        assert_eq!(
+            (0..7)
+                .map(|_| retry.next_delay().as_secs())
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 8, 15, 15, 15],
+        );
+        retry.reset();
+        assert_eq!(retry.next_delay(), Duration::from_secs(1));
     }
 
     #[test]

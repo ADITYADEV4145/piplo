@@ -19,6 +19,7 @@ use objc2_app_kit::{
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
+use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 use objc2_foundation::{
     NSError, NSHTTPURLResponse, NSMutableURLRequest, NSPoint, NSRect, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL, NSURLRequest, NSURLSession,
@@ -36,7 +37,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -50,7 +51,7 @@ const MIC_LEASE: Duration = Duration::from_secs(300);
 const BUDGET_PAUSED: &str =
     "Cloud spending paused. You can leave this call open or continue offline in Call mode.";
 const READY: &str = "Microphone off";
-const DISCLOSURE: &str = "Start sends audio and the display under your pointer to OpenAI.";
+const DISCLOSURE: &str = "A call sends audio and, if permitted, your current display to OpenAI.";
 
 thread_local! {
     static PANEL: RefCell<Option<Retained<Panel>>> = const { RefCell::new(None) };
@@ -215,6 +216,9 @@ impl Drop for Socket {
 
 struct Run {
     socket: Socket,
+    connect_deadline: Instant,
+    retry_at: Option<Instant>,
+    retry_backoff: realtime::ReconnectBackoff,
     mic: VoiceIo,
     drain: Drain,
     activity: realtime::Activity,
@@ -318,22 +322,7 @@ fn cloud_hold(ledger: &Ledger, amount: u64, cap: u64) -> Result<Reservation, &'s
 }
 
 impl Run {
-    fn start() -> Result<Self, &'static str> {
-        // SAFETY: Use the static audio media type. The callback has no UI references.
-        unsafe {
-            let media = AVMediaTypeAudio.ok_or("Microphone media type unavailable.")?;
-            match AVCaptureDevice::authorizationStatusForMediaType(media) {
-                AVAuthorizationStatus::Authorized => {}
-                AVAuthorizationStatus::NotDetermined => {
-                    AVCaptureDevice::requestAccessForMediaType_completionHandler(
-                        media,
-                        &RcBlock::new(|_| {}),
-                    );
-                    return Err("Allow microphone access, then press Start again.");
-                }
-                _ => return Err("Allow Piplo or Terminal in Privacy & Security → Microphone."),
-            }
-        }
+    fn start(socket: Socket) -> Result<Self, &'static str> {
         let ledger = Ledger::open_realtime_user().map_err(|_| "Cloud spend ledger unavailable.")?;
         let budget_cap = realtime::daily_cap(
             std::env::var("PIPLO_REALTIME_DAILY_CAP_CENTS")
@@ -341,7 +330,6 @@ impl Run {
                 .as_deref(),
         );
         let mic_budget = cloud_hold(&ledger, MIC_HOLD, budget_cap).ok();
-        let socket = Socket::connect()?;
         let (mic, drain, processed) = match VoiceIo::start() {
             Ok((mic, drain)) => (mic, drain, true),
             Err(error) => {
@@ -356,6 +344,9 @@ impl Run {
         let now = Instant::now();
         Ok(Self {
             socket,
+            connect_deadline: now + Duration::from_secs(10),
+            retry_at: None,
+            retry_backoff: realtime::ReconnectBackoff::default(),
             mic,
             drain,
             activity: realtime::Activity::new(now),
@@ -419,6 +410,24 @@ impl Run {
             return Ok(());
         }
         self.audio_tick(panel, now)?;
+        if let Some(retry_at) = self.retry_at {
+            if now >= retry_at {
+                match Socket::connect() {
+                    Ok(socket) => {
+                        self.socket = socket;
+                        self.turn = 0;
+                        self.retry_at = None;
+                        self.connect_deadline = now + Duration::from_secs(10);
+                    }
+                    Err(_) => self.schedule_reconnect(panel, now),
+                }
+            }
+            return Ok(());
+        }
+        if !self.ready && now >= self.connect_deadline {
+            self.schedule_reconnect(panel, now);
+            return Ok(());
+        }
         if let Some(point) = &mut self.point {
             if now >= point.until {
                 self.point = None;
@@ -432,6 +441,13 @@ impl Run {
                 Event::Ready => {
                     eprintln!("Skydive: realtime session ready");
                     self.ready = true;
+                    self.retry_backoff.reset();
+                    if let Some(screen) = &mut self.screen {
+                        screen.refresh();
+                        panel.screen_status.setStringValue(&ns_string(
+                            "SCREEN ON · Display under pointer sent to OpenAI",
+                        ));
+                    }
                     for frame in self.connecting_audio.take() {
                         self.socket.send(&realtime::append(&frame));
                     }
@@ -574,9 +590,8 @@ impl Run {
                     eprintln!("Skydive: response finished");
                 }
                 Event::Failed => {
-                    return Err(
-                        "Realtime connection failed. Check the OpenAI key, model access, or connection.",
-                    );
+                    self.schedule_reconnect(panel, now);
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -622,12 +637,37 @@ impl Run {
         self.mic.silence();
         self.reset_audio();
         self.stop_screen(panel);
+        self.socket.task.cancel();
         panel.status.setStringValue(&ns_string(BUDGET_PAUSED));
         eprintln!("Skydive: {BUDGET_PAUSED}");
         // SAFETY: Speech synthesis and the graph are both owned on this thread.
         let utterance =
             unsafe { AVSpeechUtterance::speechUtteranceWithString(&ns_string(BUDGET_PAUSED)) };
         self.mic.speak(&self.speech, &utterance);
+    }
+
+    fn schedule_reconnect(&mut self, panel: &ViewState, now: Instant) {
+        self.socket.task.cancel();
+        self.ready = false;
+        self.mic.silence();
+        self.playback = None;
+        self.replying = false;
+        self.reply_budget = None;
+        self.readback = None;
+        self.point = None;
+        self.last_frame = None;
+        self.reply_frame = None;
+        self.retry_at = Some(now + self.retry_backoff.next_delay());
+        self.reset_audio();
+        panel
+            .status
+            .setStringValue(&ns_string("Reconnecting to OpenAI…"));
+        if self.screen.is_some() {
+            panel
+                .screen_status
+                .setStringValue(&ns_string("Screen sharing paused · Reconnecting"));
+        }
+        eprintln!("Skydive: realtime connection lost; retrying");
     }
 
     fn audio_tick(&mut self, panel: &ViewState, now: Instant) -> Result<(), &'static str> {
@@ -665,7 +705,9 @@ impl Run {
                 if self.pcm.len() == FRAME {
                     if self.ready {
                         self.socket.send(&realtime::append(&self.pcm));
-                    } else if let Ok(frame) = self.pcm.as_slice().try_into() {
+                    } else if self.retry_at.is_none()
+                        && let Ok(frame) = self.pcm.as_slice().try_into()
+                    {
                         self.connecting_audio.keep(frame);
                     }
                     self.pcm.clear();
@@ -1074,11 +1116,69 @@ struct ViewState {
     share: Retained<NSButton>,
     screen_status: Retained<NSTextField>,
     run: Option<Run>,
+    pending: Option<(Socket, Arc<AtomicU8>)>,
 }
 
 impl ViewState {
+    fn start(&mut self) {
+        if self.run.is_some() || self.pending.is_some() {
+            return;
+        }
+        let result = (|| {
+            // SAFETY: The static media type and permission callback do not borrow the UI.
+            unsafe {
+                let media = AVMediaTypeAudio.ok_or("Microphone media type unavailable.")?;
+                match AVCaptureDevice::authorizationStatusForMediaType(media) {
+                    AVAuthorizationStatus::Authorized => self.start_run(Socket::connect()?),
+                    AVAuthorizationStatus::NotDetermined => {
+                        let socket = Socket::connect()?;
+                        let decision = Arc::new(AtomicU8::new(0));
+                        let callback = Arc::clone(&decision);
+                        AVCaptureDevice::requestAccessForMediaType_completionHandler(
+                            media,
+                            &RcBlock::new(move |granted: objc2::runtime::Bool| {
+                                callback.store(
+                                    if granted.as_bool() { 1 } else { 2 },
+                                    Ordering::Release,
+                                );
+                            }),
+                        );
+                        self.pending = Some((socket, decision));
+                        self.status.setStringValue(&ns_string(
+                            "Allow microphone access to start the call.",
+                        ));
+                        Ok(())
+                    }
+                    _ => Err("Allow Piplo or Terminal in Privacy & Security → Microphone."),
+                }
+            }
+        })();
+        if let Err(error) = result {
+            self.end(error);
+        }
+    }
+
+    fn start_run(&mut self, socket: Socket) -> Result<(), &'static str> {
+        let mut run = Run::start(socket)?;
+        self.user.setStringValue(&ns_string(""));
+        self.reply.setStringValue(&ns_string(""));
+        self.status
+            .setStringValue(&ns_string("Connecting to OpenAI…"));
+        if run.mic_budget.is_some() && CGPreflightScreenCaptureAccess() {
+            run.start_screen(self);
+        } else {
+            self.screen_status.setStringValue(&ns_string(
+                "Screen off · Allow Screen Recording to share your display.",
+            ));
+        }
+        self.run = Some(run);
+        eprintln!("Skydive: connecting");
+        Ok(())
+    }
+
     fn end(&mut self, status: &str) {
         self.run = None;
+        self.pending = None;
         self.wave.setStringValue(&ns_string(""));
         self.share.setTitle(&ns_string("Share display"));
         self.screen_status.setStringValue(&ns_string("Screen off"));
@@ -1118,19 +1218,7 @@ define_class!(
     impl Panel {
         #[unsafe(method(start:))]
         fn start(&self, _: &AnyObject) {
-            let mut state = self.ivars().borrow_mut();
-            if state.run.is_some() { return; }
-            match Run::start() {
-                Ok(mut run) => {
-                    state.user.setStringValue(&ns_string(""));
-                    state.reply.setStringValue(&ns_string(""));
-                    state.status.setStringValue(&ns_string("Connecting to OpenAI…"));
-                    run.start_screen(&state);
-                    state.run = Some(run);
-                    eprintln!("Skydive: connecting");
-                }
-                Err(error) => state.end(error),
-            }
+            self.ivars().borrow_mut().start();
         }
 
         #[unsafe(method(stop:))]
@@ -1156,6 +1244,19 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _: &NSTimer) {
             let mut state = self.ivars().borrow_mut();
+            if let Some(decision) = state.pending.as_ref()
+                .map(|(_, decision)| decision.load(Ordering::Acquire))
+                .filter(|decision| *decision != 0)
+                && let Some((socket, _)) = state.pending.take()
+            {
+                if decision == 1 {
+                    if let Err(error) = state.start_run(socket) {
+                        state.end(error);
+                    }
+                } else {
+                    state.end("Allow Piplo or Terminal in Privacy & Security → Microphone.");
+                }
+            }
             if let Some(mut run) = state.run.take() {
                 match run.tick(&state) {
                     Ok(()) => state.run = Some(run),
@@ -1173,7 +1274,7 @@ pub(super) fn stop() {
     PANEL.with_borrow(|panel| {
         if let Some(panel) = panel
             && let Ok(mut state) = panel.ivars().try_borrow_mut()
-            && state.run.is_some()
+            && (state.run.is_some() || state.pending.is_some())
         {
             state.end("Stopped. Microphone off.");
         }
@@ -1185,6 +1286,7 @@ pub(super) fn show(mtm: MainThreadMarker) {
         let panel = current.get_or_insert_with(|| build(mtm));
         panel.ivars().borrow().window.makeKeyAndOrderFront(None);
         NSApplication::sharedApplication(mtm).activate();
+        panel.ivars().borrow_mut().start();
     });
 }
 
@@ -1224,6 +1326,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
                 34.,
             ),
             run: None,
+            pending: None,
         };
         let panel: Retained<Panel> = msg_send![
             super(Panel::alloc(mtm).set_ivars(RefCell::new(state))),
@@ -1232,7 +1335,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
         share.setTarget(Some(&panel));
         share.setAction(Some(sel!(shareDisplay:)));
         for (title, x, action) in [
-            ("Start mic", 14., sel!(start:)),
+            ("Start call", 14., sel!(start:)),
             ("Stop (Esc)", 146., sel!(stop:)),
         ] {
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect(x, 12., 124., 32.));
