@@ -6,16 +6,45 @@ use piplo_models::{Budget, ModelError};
 use reqwest::header::HeaderValue;
 use std::{
     future::Future,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, sync::watch};
+use zeroize::Zeroizing;
 
 pub trait Credentials {
     fn key(&self, provider: Provider) -> Result<Vec<u8>, Error>;
 }
 
 pub struct Keychain;
+
+#[derive(Clone)]
+pub struct OpenAiCredential(Arc<Zeroizing<Vec<u8>>>);
+
+impl OpenAiCredential {
+    #[cfg(target_os = "macos")]
+    pub fn load() -> Result<Self, i32> {
+        Keychain
+            .key_with_status(Provider::OpenAi)
+            .map(|key| Self(Arc::new(Zeroizing::new(key))))
+    }
+
+    pub fn authorization(&self) -> Result<Zeroizing<String>, Error> {
+        authorization(self.bytes())
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+fn authorization(key: &[u8]) -> Result<Zeroizing<String>, Error> {
+    let key = std::str::from_utf8(key).map_err(|_| Error::CredentialUnavailable)?;
+    if key.is_empty() || key.len() > 1024 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Error::CredentialUnavailable);
+    }
+    Ok(Zeroizing::new(format!("Bearer {key}")))
+}
 
 impl Keychain {
     #[cfg(target_os = "macos")]
@@ -50,6 +79,12 @@ pub struct Transport {
     engine: OnceLock<Result<(Runtime, reqwest::Client), Error>>,
 }
 
+pub(crate) struct Exchange {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub first_byte: Option<Duration>,
+}
+
 pub(crate) fn check(budget: &Budget) -> Result<(), Error> {
     budget.check().map_err(|e| match e {
         ModelError::Deadline => Error::Deadline,
@@ -66,7 +101,7 @@ impl Transport {
         budget: &Budget,
         abort: watch::Receiver<bool>,
     ) -> Result<Reply, Error> {
-        let (_, body) = self.send_raw(provider, key, body, budget, abort, false)?;
+        let Exchange { body, .. } = self.send_raw(provider, key, body, budget, abort, false)?;
         match provider {
             Provider::Jev => protocol::jev(body.as_slice()),
             Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
@@ -82,14 +117,11 @@ impl Transport {
         budget: &Budget,
         abort: watch::Receiver<bool>,
         inspect_error_body: bool,
-    ) -> Result<(u16, Vec<u8>), Error> {
+    ) -> Result<Exchange, Error> {
         check(budget)?;
-        let key = std::str::from_utf8(key).map_err(|_| Error::CredentialUnavailable)?;
-        if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::CredentialUnavailable);
-        }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| Error::CredentialUnavailable)?;
+        let auth = authorization(key)?;
+        let mut authorization =
+            HeaderValue::from_str(&auth).map_err(|_| Error::CredentialUnavailable)?;
         authorization.set_sensitive(true);
         let (runtime, client) = self
             .engine
@@ -145,26 +177,35 @@ pub(crate) async fn read_response(
 ) -> Result<Vec<u8>, Error> {
     read_exchange(request, Some(provider))
         .await
-        .map(|(_, body)| body)
+        .map(|exchange| exchange.body)
 }
 
 async fn read_exchange(
     request: reqwest::RequestBuilder,
     check_provider: Option<Provider>,
-) -> Result<(u16, Vec<u8>), Error> {
+) -> Result<Exchange, Error> {
+    let started = Instant::now();
     let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
     let status = response.status().as_u16();
     if let Some(provider) = check_provider {
         check_status(provider, status)?;
     }
     let mut bytes = Vec::new();
+    let mut first_byte = None;
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Truncated)? {
+        if !chunk.is_empty() && first_byte.is_none() {
+            first_byte = Some(started.elapsed());
+        }
         if bytes.len().saturating_add(chunk.len()) > 256 * 1024 {
             return Err(Error::InvalidResponse);
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((status, bytes))
+    Ok(Exchange {
+        status,
+        body: bytes,
+        first_byte,
+    })
 }
 
 pub(crate) fn check_status(provider: Provider, status: u16) -> Result<(), Error> {

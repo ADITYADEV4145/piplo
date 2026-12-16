@@ -28,7 +28,7 @@ use objc2_foundation::{
 };
 use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
-    Keychain, Provider, grounding,
+    OpenAiCredential, grounding,
     ledger::{Ledger, Rate, Reservation, Unit, Usage},
     realtime::{self, Approval, Event, Tool},
 };
@@ -65,6 +65,7 @@ thread_local! {
 
 struct Socket {
     request: Retained<NSMutableURLRequest>,
+    credential: OpenAiCredential,
     session: Retained<NSURLSession>,
     task: Retained<NSURLSessionWebSocketTask>,
     events: Receiver<Event>,
@@ -98,32 +99,42 @@ define_class!(
     }
 );
 
+fn load_credential() -> Result<OpenAiCredential, &'static str> {
+    let started = Instant::now();
+    let credential = OpenAiCredential::load().map_err(|status| {
+        let reason = match status {
+            -25300 => "OpenAI Keychain item not found.",
+            -128 | -25293 => "OpenAI Keychain access cancelled or denied.",
+            -25308 => {
+                "OpenAI Keychain interaction not allowed. Unlock the login keychain and retry."
+            }
+            _ => "Could not read the OpenAI Keychain item.",
+        };
+        eprintln!("Skydive: {reason} OSStatus={status}");
+        reason
+    })?;
+    eprintln!(
+        "Skydive: session Keychain {} ms",
+        started.elapsed().as_millis()
+    );
+    Ok(credential)
+}
+
 impl Socket {
     fn connect() -> Result<Self, &'static str> {
         let url = NSURL::URLWithString(&ns_string(realtime::ENDPOINT))
             .ok_or("Invalid Realtime endpoint.")?;
         let request = NSMutableURLRequest::requestWithURL(&url);
-        let mut key = Keychain.key_with_status(Provider::OpenAi).map_err(|status| {
-            let reason = match status {
-                -25300 => "OpenAI Keychain item not found.",
-                -128 | -25293 => "OpenAI Keychain access cancelled or denied.",
-                -25308 => "OpenAI Keychain interaction not allowed. Unlock the login keychain and retry.",
-                _ => "Could not read the OpenAI Keychain item.",
-            };
-            eprintln!("Skydive: {reason} OSStatus={status}");
-            reason
-        })?;
-        let auth = std::str::from_utf8(&key)
-            .ok()
-            .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
-            .map(|key| ns_string(&format!("Bearer {key}")));
-        key.fill(0);
-        let auth = auth.ok_or("Invalid OpenAI credential.")?;
+        let credential = load_credential()?;
+        let auth = credential
+            .authorization()
+            .map_err(|_| "Invalid OpenAI credential.")?;
+        let auth = ns_string(&auth);
         request.setValue_forHTTPHeaderField(Some(&auth), &ns_string("Authorization"));
-        Ok(Self::open(request))
+        Ok(Self::open(request, credential))
     }
 
-    fn open(request: Retained<NSMutableURLRequest>) -> Self {
+    fn open(request: Retained<NSMutableURLRequest>, credential: OpenAiCredential) -> Self {
         let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
         // SAFETY: This stateless delegate has no thread affinity and uses Foundation's default queue.
         let session = unsafe {
@@ -141,6 +152,7 @@ impl Socket {
         let socket = Self {
             session,
             request,
+            credential,
             task,
             incoming,
             events,
@@ -366,12 +378,14 @@ struct Seen {
 }
 
 struct DesktopTask {
+    credential: OpenAiCredential,
     instruction: String,
     utterance: String,
     screen: Screen,
     continuation: Option<grounding::Continuation>,
     pending: Option<PendingStep>,
     batch: Option<ActionBatch>,
+    requests: usize,
     steps: usize,
     actions: usize,
     started: Instant,
@@ -400,7 +414,11 @@ enum TaskUpdate {
 const TASK_DONE: &str = "The task model reports completion after checking the screen.";
 
 impl DesktopTask {
-    fn start(instruction: String, utterance: String) -> Result<Box<Self>, &'static str> {
+    fn start(
+        instruction: String,
+        utterance: String,
+        credential: OpenAiCredential,
+    ) -> Result<Box<Self>, &'static str> {
         if !grounding::valid_instruction(&instruction) || !grounding::valid_instruction(&utterance)
         {
             return Err("Invalid task instruction.");
@@ -412,12 +430,14 @@ impl DesktopTask {
         }
         let now = Instant::now();
         Ok(Box::new(Self {
+            credential,
             instruction,
             utterance,
             screen: Screen::for_task()?,
             continuation: None,
             pending: None,
             batch: None,
+            requests: 0,
             steps: 0,
             actions: 0,
             started: now,
@@ -438,17 +458,19 @@ impl DesktopTask {
             let Some(pending) = self.pending.take() else {
                 unreachable!()
             };
-            let update = match result {
+            match result {
                 Ok(grounding::Step::Action { actions, next }) => {
                     let mut actions: VecDeque<_> = actions.into_iter().flatten().collect();
-                    if self.steps > grounding::MAX_STEPS
-                        || self.actions + actions.len() > grounding::MAX_STEPS
-                    {
-                        return Err("Task reached the step limit without verifying completion.");
-                    }
-                    self.actions += actions.len();
                     self.continuation = Some(next);
                     if let Some(action) = actions.pop_front() {
+                        let count = 1 + actions.len();
+                        if self.actions + count > grounding::MAX_STEPS {
+                            return Err(
+                                "Task reached the action limit without verifying completion.",
+                            );
+                        }
+                        self.actions += count;
+                        self.steps += 1;
                         if !actions.is_empty() {
                             self.batch = Some(ActionBatch {
                                 actions,
@@ -463,9 +485,13 @@ impl DesktopTask {
                             pending.focus,
                         );
                     }
-                    "Checking screen."
+                    let now = Instant::now();
+                    self.step_started = now;
+                    self.screen.refresh();
+                    return self.poll(now, ledger, cap);
                 }
                 Ok(grounding::Step::Done) => {
+                    self.steps += 1;
                     self.log_step("Checked final screen.");
                     return Ok(Some(TaskUpdate::Done));
                 }
@@ -481,10 +507,10 @@ impl DesktopTask {
                     eprintln!("Skydive: computer-use request error: {error:?}");
                     return Err("Computer-use request failed or returned an unsupported action.");
                 }
-            };
-            self.log_step(update);
-            self.step_started = Instant::now();
-            return Ok(None);
+            }
+        }
+        if self.batch.is_none() && self.requests > grounding::MAX_STEPS {
+            return Err("Task reached the request limit without verifying completion.");
         }
         let Some(frame) = self.screen.poll(now, Duration::ZERO) else {
             return Ok(None);
@@ -515,6 +541,7 @@ impl DesktopTask {
                 .as_millis()
         );
         let job = grounding::Job::start(
+            self.credential.clone(),
             &self.instruction,
             &self.utterance,
             frame.jpeg,
@@ -523,7 +550,7 @@ impl DesktopTask {
         )
         .map_err(|_| "Could not start the computer-use request.")?;
         budget.mark_sent();
-        self.steps += 1;
+        self.requests += 1;
         self.pending = Some(PendingStep {
             job,
             frame: input_frame,
@@ -554,7 +581,7 @@ impl DesktopTask {
     fn log_step(&self, label: &'static str) {
         eprintln!(
             "Skydive: task step {} {} ms · {label}",
-            self.steps,
+            self.steps.max(1),
             self.step_started.elapsed().as_millis()
         );
     }
@@ -603,7 +630,7 @@ pub(super) fn run_task_selftest(instruction: &str) -> Result<(), &'static str> {
             .ok()
             .as_deref(),
     );
-    let mut task = DesktopTask::start(instruction.into(), instruction.into())?;
+    let mut task = DesktopTask::start(instruction.into(), instruction.into(), load_credential()?)?;
     eprintln!("Skydive: task self-test started; press Control-C to stop.");
     let result = loop {
         let update = objc2::rc::autoreleasepool(|_| {
@@ -752,7 +779,8 @@ impl Run {
         self.audio_tick(panel, now);
         if let Some(retry_at) = self.retry_at {
             if now >= retry_at {
-                self.socket = Socket::open(self.socket.request.clone());
+                self.socket =
+                    Socket::open(self.socket.request.clone(), self.socket.credential.clone());
                 self.turn = 0;
                 self.retry_at = None;
                 self.connect_deadline = now + Duration::from_secs(10);
@@ -1345,7 +1373,11 @@ impl Run {
                 if self.screen.is_none() {
                     return "Share the display before requesting a desktop task.";
                 }
-                match DesktopTask::start(instruction, utterance.to_owned()) {
+                match DesktopTask::start(
+                    instruction,
+                    utterance.to_owned(),
+                    self.socket.credential.clone(),
+                ) {
                     Ok(task) => {
                         self.grounding = Some(task);
                         panel

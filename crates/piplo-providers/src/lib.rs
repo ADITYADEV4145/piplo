@@ -8,7 +8,7 @@ mod transport;
 
 pub use protocol::{Fields, Image, Provider};
 pub use session::{Client, Preview, Profile, RequestError, Session};
-pub use transport::{Credentials, Keychain, Transport};
+pub use transport::{Credentials, Keychain, OpenAiCredential, Transport};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
