@@ -94,7 +94,7 @@ impl Socket {
         // SAFETY: This stateless delegate has no thread affinity and uses Foundation's default queue.
         let session = unsafe {
             let delegate: Retained<ConnectionDelegate> =
-                msg_send![super(ConnectionDelegate::alloc()), init];
+                msg_send![super(ConnectionDelegate::alloc().set_ivars(())), init];
             NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
                 &config,
                 Some(ProtocolObject::from_ref(&*delegate)),
@@ -517,7 +517,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Panel> {
     let frame = rect(0., 0., 490., 252.);
     // SAFETY: Initialize AppKit controls on their owning main thread.
     unsafe {
-        let window: Retained<VoicePanel> = msg_send![super(VoicePanel::alloc(mtm)),
+        let window: Retained<VoicePanel> = msg_send![super(VoicePanel::alloc(mtm).set_ivars(())),
             initWithContentRect: frame, styleMask: NSWindowStyleMask::Titled,
             backing: NSBackingStoreType::Buffered, defer: false];
         window.setTitle(&ns_string("Piplo · Skydive preview"));
