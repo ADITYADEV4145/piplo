@@ -135,7 +135,7 @@ impl Socket {
             )
         };
         let task = session.webSocketTaskWithRequest(&request);
-        task.setMaximumMessageSize(realtime::MAX_SERVER_MESSAGE);
+        task.setMaximumMessageSize(realtime::MAX_SERVER_MESSAGE as isize);
         let (incoming, events) = mpsc::sync_channel(1);
         let socket = Self {
             session,
