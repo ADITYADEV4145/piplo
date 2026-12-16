@@ -14,10 +14,6 @@ allow = [
     "Zlib",
 ]
 
-[licenses.private]
-# First-party licensing is an owner decision, not a third-party exception.
-ignore = true
-
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

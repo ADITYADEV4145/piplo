@@ -68,6 +68,8 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-## Distribution license
+## License
 
-The project owner has not selected a distribution license. No redistribution license is granted by this repository.
+Copyright © 2026 Aditya. Piplo is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+Third-party dependencies and model weights retain their own terms. See [third-party notices](THIRD-PARTY-NOTICES.md). The unsigned app is for local evaluation; see the [release matrix](docs/p08-release-verification.md) for public distribution readiness.

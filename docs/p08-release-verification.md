@@ -15,7 +15,7 @@
 | Interactive clean install and cross-release migration | PENDING | Follow the clean-account checklist below. Headless same-build replacement does not verify LaunchServices, TCC, Finder, UI first run or upgrade between separately versioned releases. |
 | Dependency advisory, license and ban checks | PASS | `cargo deny --all-features --locked check` and `cargo audit`. Updated `serde_json` and `rtrb`. Lockfile-only Torch dependencies have narrow documented audit exceptions and are banned from the supported build graph. Remaining audit warnings are reported, not treated as release clearance. See [third-party notices](../THIRD-PARTY-NOTICES.md). |
 | Signing, notarization and redistribution clearance | PENDING | Developer ID signing and notarization need authorized credentials. Review upstream notices and redistribution requirements before distribution. No updater. |
-| Owner distribution license | FAIL | No owner-selected distribution license; public release is blocked. |
+| Owner source-code license | PASS | Aditya selected [MIT](../LICENSE-MIT) OR [Apache-2.0](../LICENSE-APACHE). The choice does not clear the separate binary distribution gates. |
 
 ## Build and inspect on Apple Silicon
 

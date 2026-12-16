@@ -7,7 +7,7 @@
 3. **Profiling:** Source review and prior model load probes only. Linux performance counters were unavailable; profiling native copies, AX waits and remote context remains open.
 4. **Reliability:** 1,000/1,000 reducer interruptions passed, with zero late fixture dispatches. Offline suite tracing was clean. Native effect-boundary, OS fault and 60-minute soak tests remain pending.
 5. **Packaging:** The Rust packager targets macOS 14+ arm64, includes synthetic reports and [third-party notices](../THIRD-PARTY-NOTICES.md), and emits an unsigned archive, checksum and version metadata. [Hosted CI](https://github.com/ADITYADEV4145/piplo/actions/runs/49788300513) passed archive inspection, the headless lifecycle smoke test and the dependency checks. Signing, redistribution clearance and interactive install and upgrade remain open.
-6. **Release:** [Release matrix](p08-release-verification.md) separates portable success, local Mac qualification and blocked public distribution. The owner has yet to select a license. Next: run the matrix on a clean Apple Silicon Mac before considering a release.
+6. **Release:** [Release matrix](p08-release-verification.md) separates portable success, local Mac qualification and blocked public distribution. Piplo is dual-licensed under MIT OR Apache-2.0. Next: run the remaining gates on a clean Apple Silicon Mac before considering a release.
 
 ## P07 — Editable local workflows and verified report demo
 
@@ -132,4 +132,4 @@ cargo run --release --locked -p piplo-cli -- bench
 
 The tests verify the expected demo output and replay equality automatically. Confirm the terminal shows a preview but no dispatch for #1 after cancel, then a dispatch and verified readback for #2. Record Mac fixture output separately; it still does not measure native input-to-visible or physical Stop.
 
-**Next entry point:** P01 — Native companion and interruption. Rerun the regression cases first and review pending Mac evidence. Keep control separate from the planner, preserve explicit approval and readback, and add native APIs only in macOS-specific code. License selection remains an owner decision.
+**Next entry point:** P01 — Native companion and interruption. Rerun the regression cases first and review pending Mac evidence. Keep control separate from the planner, preserve explicit approval and readback, and add native APIs only in macOS-specific code.

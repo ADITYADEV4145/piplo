@@ -9,4 +9,6 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-Gate native changes with hosted Apple Silicon builds and label physical Mac checks separately. See the [architecture](docs/architecture.md) and [release gate](docs/p08-release-verification.md). Do not redistribute until the owner selects a license.
+Gate native changes with hosted Apple Silicon builds and label physical Mac checks separately. See the [architecture](docs/architecture.md) and [release gate](docs/p08-release-verification.md).
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Piplo is licensed under the [MIT License](LICENSE-MIT) OR the [Apache License, Version 2.0](LICENSE-APACHE), at the recipient's option, without additional terms or conditions.
