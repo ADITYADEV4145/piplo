@@ -34,6 +34,7 @@ use std::{
 
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const SIDE: f64 = 896.;
+const TASK_SIDE: f64 = 1600.;
 const TIMEOUT: Duration = Duration::from_secs(4);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +52,7 @@ pub(super) struct Screen {
     request: Option<(Instant, Receiver<CaptureResult>)>,
     next: Instant,
     canceled: Arc<AtomicBool>,
-    native: bool,
+    task: bool,
 }
 
 impl Screen {
@@ -66,13 +67,13 @@ impl Screen {
             request: None,
             next: Instant::now(),
             canceled: Arc::new(AtomicBool::new(false)),
-            native: false,
+            task: false,
         })
     }
 
-    pub fn full_resolution() -> Result<Self, &'static str> {
+    pub fn for_task() -> Result<Self, &'static str> {
         let mut screen = Self::start()?;
-        screen.native = true;
+        screen.task = true;
         Ok(screen)
     }
 
@@ -102,7 +103,7 @@ impl Screen {
             self.next = now + interval;
             request(Arc::new(Work {
                 id: cursor_display(),
-                native: self.native,
+                task: self.task,
                 canceled: self.canceled.clone(),
                 sender,
             }));
@@ -148,7 +149,7 @@ impl Drop for Screen {
 
 struct Work {
     id: u32,
-    native: bool,
+    task: bool,
     canceled: Arc<AtomicBool>,
     sender: SyncSender<CaptureResult>,
 }
@@ -211,8 +212,8 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
             &NSArray::new(),
         );
         let bounds = display_bounds(work.id);
-        let scale = if work.native {
-            f64::from(filter.pointPixelScale())
+        let scale = if work.task {
+            f64::from(filter.pointPixelScale()).min(TASK_SIDE / bounds.width.max(bounds.height))
         } else {
             SIDE / bounds.width.max(bounds.height)
         };
@@ -239,7 +240,7 @@ fn capture(content: &SCShareableContent, work: &Arc<Work>) {
                 .as_ref()
                 .filter(|_| error.is_null())
                 .ok_or("The main display returned no frame.")
-                .and_then(|sample| encode(sample, width, height, job.id, bounds, job.native));
+                .and_then(|sample| encode(sample, width, height, job.id, bounds, job.task));
             job.emit(result);
         });
         SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
@@ -256,7 +257,7 @@ fn encode(
     height: usize,
     display: u32,
     bounds: DisplayBounds,
-    native: bool,
+    task: bool,
 ) -> CaptureResult {
     let bad = "Unsupported or protected screen frame.";
     // SAFETY: The sample remains live for the entire callback and no native pointer escapes.
@@ -306,7 +307,7 @@ fn encode(
     )
         .hash(&mut hash);
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, if native { 75 } else { 55 })
+    JpegEncoder::new_with_quality(&mut jpeg, if task { 75 } else { 55 })
         .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
         .map_err(|_| bad)?;
     Ok(Frame {

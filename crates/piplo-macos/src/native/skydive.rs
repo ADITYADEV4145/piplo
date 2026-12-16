@@ -34,6 +34,7 @@ use piplo_providers::{
 };
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     sync::{
         Arc,
@@ -370,9 +371,17 @@ struct DesktopTask {
     screen: Screen,
     continuation: Option<grounding::Continuation>,
     pending: Option<PendingStep>,
+    batch: Option<ActionBatch>,
     steps: usize,
+    actions: usize,
     started: Instant,
     step_started: Instant,
+}
+
+struct ActionBatch {
+    actions: VecDeque<realtime::Input>,
+    frame: InputFrame,
+    dimensions: (u32, u32),
 }
 
 struct PendingStep {
@@ -405,10 +414,12 @@ impl DesktopTask {
         Ok(Box::new(Self {
             instruction,
             utterance,
-            screen: Screen::full_resolution()?,
+            screen: Screen::for_task()?,
             continuation: None,
             pending: None,
+            batch: None,
             steps: 0,
+            actions: 0,
             started: now,
             step_started: now,
         }))
@@ -428,25 +439,29 @@ impl DesktopTask {
                 unreachable!()
             };
             let update = match result {
-                Ok(grounding::Step::Action { action, next }) => {
-                    if self.steps > grounding::MAX_STEPS {
+                Ok(grounding::Step::Action { actions, next }) => {
+                    let mut actions: VecDeque<_> = actions.into_iter().flatten().collect();
+                    if self.steps > grounding::MAX_STEPS
+                        || self.actions + actions.len() > grounding::MAX_STEPS
+                    {
                         return Err("Task reached the step limit without verifying completion.");
                     }
+                    self.actions += actions.len();
                     self.continuation = Some(next);
-                    if let Some(action) = action {
-                        if matches!(action, realtime::Input::Key(_) | realtime::Input::Text(_))
-                            && (pending.focus.is_none() || ax::input_target(None) != pending.focus)
-                        {
-                            return Err("Keyboard focus changed during the task. No input sent.");
+                    if let Some(action) = actions.pop_front() {
+                        if !actions.is_empty() {
+                            self.batch = Some(ActionBatch {
+                                actions,
+                                frame: pending.frame,
+                                dimensions: pending.dimensions,
+                            });
                         }
-                        let risk_context = format!("{} {}", self.utterance, self.instruction);
-                        let prepared = Prepared::new(
+                        return self.prepare_action(
                             action,
                             pending.frame,
-                            &risk_context,
                             pending.dimensions,
-                        )?;
-                        return Ok(Some(TaskUpdate::Action(Box::new(prepared), pending.frame)));
+                            pending.focus,
+                        );
                     }
                     "Checking screen."
                 }
@@ -475,7 +490,30 @@ impl DesktopTask {
             return Ok(None);
         };
         let frame = frame?;
+        let input_frame = (frame.display, frame.bounds, frame.fingerprint);
+        let focus = ax::input_target(None);
+        if let Some(mut batch) = self.batch.take() {
+            if (frame.display, frame.bounds, frame.dimensions)
+                != (batch.frame.0, batch.frame.1, batch.dimensions)
+            {
+                return Err("The display changed during the action batch. No further input sent.");
+            }
+            let action = batch.actions.pop_front().expect("nonempty batch");
+            if !batch.actions.is_empty() {
+                self.batch = Some(batch);
+            }
+            return self.prepare_action(action, input_frame, frame.dimensions, focus);
+        }
+        let capture_elapsed = self.step_started.elapsed();
         let mut budget = cloud_hold(ledger, GROUND_HOLD, cap)?;
+        eprintln!(
+            "Skydive: computer-use capture/setup {} ms · budget {} ms",
+            capture_elapsed.as_millis(),
+            self.step_started
+                .elapsed()
+                .saturating_sub(capture_elapsed)
+                .as_millis()
+        );
         let job = grounding::Job::start(
             &self.instruction,
             &self.utterance,
@@ -488,12 +526,29 @@ impl DesktopTask {
         self.steps += 1;
         self.pending = Some(PendingStep {
             job,
-            frame: (frame.display, frame.bounds, frame.fingerprint),
+            frame: input_frame,
             dimensions: frame.dimensions,
-            focus: ax::input_target(None),
+            focus,
             _budget: budget,
         });
         Ok(None)
+    }
+
+    fn prepare_action(
+        &self,
+        action: realtime::Input,
+        frame: InputFrame,
+        dimensions: (u32, u32),
+        focus: Option<ax::InputTarget>,
+    ) -> Result<Option<TaskUpdate>, &'static str> {
+        if matches!(action, realtime::Input::Key(_) | realtime::Input::Text(_))
+            && (focus.is_none() || ax::input_target(None) != focus)
+        {
+            return Err("Keyboard focus changed during the task. No input sent.");
+        }
+        let risk_context = format!("{} {}", self.utterance, self.instruction);
+        let prepared = Prepared::new(action, frame, &risk_context, dimensions)?;
+        Ok(Some(TaskUpdate::Action(Box::new(prepared), frame)))
     }
 
     fn log_step(&self, label: &'static str) {

@@ -66,7 +66,7 @@ impl Transport {
         budget: &Budget,
         abort: watch::Receiver<bool>,
     ) -> Result<Reply, Error> {
-        let body = self.send_raw(provider, key, body, budget, abort)?;
+        let (_, body) = self.send_raw(provider, key, body, budget, abort, false)?;
         match provider {
             Provider::Jev => protocol::jev(body.as_slice()),
             Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
@@ -81,7 +81,8 @@ impl Transport {
         body: &[u8],
         budget: &Budget,
         abort: watch::Receiver<bool>,
-    ) -> Result<Vec<u8>, Error> {
+        inspect_error_body: bool,
+    ) -> Result<(u16, Vec<u8>), Error> {
         check(budget)?;
         let key = std::str::from_utf8(key).map_err(|_| Error::CredentialUnavailable)?;
         if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
@@ -118,7 +119,7 @@ impl Transport {
         let body = runtime.block_on(abortable(
             abort,
             remaining,
-            read_response(provider, request),
+            read_exchange(request, (!inspect_error_body).then_some(provider)),
         ))?;
         check(budget)?;
         Ok(body)
@@ -137,12 +138,25 @@ pub(crate) async fn abortable<T>(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn read_response(
     provider: Provider,
     request: reqwest::RequestBuilder,
 ) -> Result<Vec<u8>, Error> {
+    read_exchange(request, Some(provider))
+        .await
+        .map(|(_, body)| body)
+}
+
+async fn read_exchange(
+    request: reqwest::RequestBuilder,
+    check_provider: Option<Provider>,
+) -> Result<(u16, Vec<u8>), Error> {
     let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
-    check_status(provider, response.status().as_u16())?;
+    let status = response.status().as_u16();
+    if let Some(provider) = check_provider {
+        check_status(provider, status)?;
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Truncated)? {
         if bytes.len().saturating_add(chunk.len()) > 256 * 1024 {
@@ -150,10 +164,10 @@ pub(crate) async fn read_response(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    Ok((status, bytes))
 }
 
-fn check_status(provider: Provider, status: u16) -> Result<(), Error> {
+pub(crate) fn check_status(provider: Provider, status: u16) -> Result<(), Error> {
     match status {
         200 => Ok(()),
         _ => Err(Error::HttpStatus { provider, status }),
