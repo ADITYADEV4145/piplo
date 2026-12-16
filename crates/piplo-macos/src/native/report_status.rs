@@ -40,7 +40,7 @@ enum Phase {
     Waiting {
         at: Instant,
         source: Scope,
-        draft: Draft,
+        draft: Box<Draft>,
     },
     Writing {
         pid: i32,
@@ -55,7 +55,7 @@ thread_local! {
 
 pub(super) fn stop_from_hotkey() -> bool {
     if let Some(active) = ACTIVE.with_borrow(|active| active.as_ref().and_then(Weak::load)) {
-        active.stop_request(None);
+        active.request_stop();
         true
     } else {
         false
@@ -77,7 +77,7 @@ define_class!(
 
         #[unsafe(method(stopReport:))]
         fn stop_request(&self, _: Option<&AnyObject>) {
-            self.ivars().borrow_mut().stop(self.mtm());
+            self.request_stop();
         }
 
         #[unsafe(method(suspendReport:))]
@@ -123,6 +123,12 @@ define_class!(
         }
     }
 );
+
+impl Active {
+    fn request_stop(&self) {
+        self.ivars().borrow_mut().stop(self.mtm());
+    }
+}
 
 impl State {
     fn message(&self, mtm: MainThreadMarker, label: &str, detail: &str) {
@@ -282,7 +288,7 @@ pub(super) fn run(source: Scope, output: Scope, draft: Draft) -> io::Result<()> 
         phase: Phase::Waiting {
             at: Instant::now() + Duration::from_secs(5),
             source,
-            draft,
+            draft: Box::new(draft),
         },
         receipt: None,
         failed: false,
