@@ -1,4 +1,8 @@
-use super::voice_io::VoiceIo;
+use super::{
+    desktop_call::{self, Action, Dispatched, Pending, Resolved},
+    voice_io::VoiceIo,
+};
+use crate::desktop_intent::{self, Intent};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -20,7 +24,7 @@ use piplo_audio::{Drain, Resampler, Waveform};
 use piplo_providers::{
     Credentials, Keychain, Provider,
     ledger::{Caps, Ledger, Rate, Reservation, Unit, Usage},
-    realtime::{self, Event},
+    realtime::{self, Approval, Event, Tool},
 };
 use std::{
     cell::RefCell,
@@ -192,6 +196,11 @@ struct Run {
     ledger: Ledger,
     mic_budget: Reservation,
     reply_budget: Option<Reservation>,
+    approval: Option<Approval<Action>>,
+    readback: Option<Pending>,
+    turn: u64,
+    item: String,
+    handled: bool,
     last_input: Instant,
     ready: bool,
     processed: bool,
@@ -277,6 +286,11 @@ impl Run {
             ledger,
             mic_budget,
             reply_budget: None,
+            approval: None,
+            readback: None,
+            turn: 0,
+            item: String::new(),
+            handled: false,
             last_input: Instant::now(),
             ready: false,
             processed,
@@ -315,9 +329,19 @@ impl Run {
                         "MIC ON · Listening · Wait for replies; barge-in unavailable"
                     }));
                 }
-                Event::SpeechStarted => {
+                Event::SpeechStarted(id) => {
                     self.activity.heard(now);
                     self.mic_budget.mark_sent();
+                    self.turn = self.turn.wrapping_add(1);
+                    self.item = id;
+                    self.readback = None;
+                    if self
+                        .approval
+                        .as_ref()
+                        .is_some_and(|approval| !approval.valid(self.turn, now))
+                    {
+                        self.approval = None;
+                    }
                     eprintln!("Skydive: speech started");
                     self.mic.silence();
                     self.interrupted = self.replying;
@@ -330,13 +354,16 @@ impl Run {
                     self.user.clear();
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
-                Event::Committed if !self.replying => {
+                Event::Committed(id)
+                    if id == self.item && !self.replying && self.approval.is_none() =>
+                {
                     self.activity.heard(now);
                     let mut budget = cloud_hold(&self.ledger, REPLY_HOLD)?;
                     budget.mark_sent();
                     self.reply_budget = Some(budget);
                     self.replying = true;
                     self.interrupted = false;
+                    self.handled = false;
                     self.reply.clear();
                     panel.reply.setStringValue(&ns_string("Piplo: …"));
                     self.socket.send(realtime::respond());
@@ -344,12 +371,41 @@ impl Run {
                 Event::UserDelta(text) => {
                     update(&mut self.user, &panel.user, "You", &text);
                 }
-                Event::UserDone(text) => {
+                Event::UserDone(id, text) if id == self.item => {
                     if realtime::stop_word(&text) {
                         return Err("Stopped by voice. Microphone off.");
                     }
                     self.user.clear();
                     update(&mut self.user, &panel.user, "You", &text);
+                    if let Some(approval) = self.approval.take() {
+                        if let Some(action) = approval.approve(self.turn, now, &text) {
+                            eprintln!("Skydive: dispatching approved desktop action");
+                            match action.dispatch(|| true) {
+                                Ok(Dispatched::AwaitingReadback(readback)) => {
+                                    self.readback = Some(readback);
+                                    panel
+                                        .status
+                                        .setStringValue(&ns_string("Checking the result…"));
+                                }
+                                Ok(Dispatched::Verified(status)) | Err(status) => {
+                                    panel.status.setStringValue(&ns_string(status));
+                                }
+                            }
+                        } else {
+                            panel
+                                .status
+                                .setStringValue(&ns_string("Proposal cancelled. No action."));
+                        }
+                    }
+                }
+                Event::ToolCall(id, tool) => {
+                    let status = if self.interrupted || !self.replying || self.handled {
+                        "Ignored stale or duplicate tool call. No action."
+                    } else {
+                        self.handled = true;
+                        self.propose(panel, now, tool)
+                    };
+                    self.socket.send(&realtime::tool_result(&id, status));
                 }
                 Event::ReplyStarted => eprintln!("Skydive: response started"),
                 Event::ReplyAudio(id, samples) if !self.interrupted => {
@@ -378,6 +434,10 @@ impl Run {
                 }
                 _ => {}
             }
+        }
+        if let Some(status) = self.readback.as_ref().and_then(Pending::result) {
+            panel.status.setStringValue(&ns_string(status));
+            self.readback = None;
         }
         if !self.replying
             && self
@@ -422,6 +482,34 @@ impl Run {
             .collect();
         panel.wave.setStringValue(&ns_string(&wave));
         Ok(())
+    }
+
+    fn propose(&mut self, panel: &ViewState, now: Instant, tool: Option<Tool>) -> &'static str {
+        let intent = match tool {
+            Some(Tool::OpenApp(name)) => Intent::OpenApp(name),
+            Some(Tool::OpenUrl(url)) => match desktop_intent::parse(&format!("open {url}")) {
+                Some(Intent::Browse(url)) => Intent::Browse(url),
+                _ => return "Rejected: only valid HTTPS websites are allowed.",
+            },
+            Some(Tool::TypeText(text)) => Intent::Type(text),
+            Some(Tool::Point { .. }) => return "No fresh screen frame is available.",
+            None => return "Rejected: tool or arguments are not allowed.",
+        };
+        match desktop_call::resolve(intent) {
+            Ok(Resolved::Preview { action, label }) => {
+                self.approval = Some(Approval::new(self.turn, now, action));
+                panel
+                    .status
+                    .setStringValue(&ns_string(&format!("{label} Say Yes to confirm.")));
+                eprintln!("Skydive: awaiting local desktop approval");
+                "Displayed an exact local preview. Nothing executed; only the user can approve."
+            }
+            Ok(Resolved::Read(_)) => "No action available.",
+            Err(status) => {
+                panel.status.setStringValue(&ns_string(status));
+                "Could not resolve a safe desktop target."
+            }
+        }
     }
 }
 
