@@ -14,6 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming, CATransaction};
+use piplo_perception::{Rect, Transform};
 
 const EDGE: f64 = 16.0;
 
@@ -322,6 +323,38 @@ impl Panels {
                 eye.removeAllAnimations();
             }
         }
+    }
+
+    pub(super) fn guide_status(&self, text: &str) {
+        let text = NSString::from_str(text);
+        self.status.setStringValue(&text);
+        self.status.setToolTip(Some(&text));
+    }
+
+    pub(super) fn guide_outline(&self, bounds: Option<Rect>, mtm: MainThreadMarker) {
+        let Some(screen) = NSScreen::screens(mtm).firstObject() else {
+            self.annotation.orderOut(None);
+            return;
+        };
+        let transform = Transform {
+            scale_x: 1.,
+            scale_y: -1.,
+            offset_x: 0.,
+            offset_y: screen.frame().size.height,
+        };
+        let Some(bounds) = bounds.and_then(|bounds| transform.map(bounds)) else {
+            self.annotation.orderOut(None);
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.outline
+            .setBorderColor(Some(&NSColor::systemMintColor().CGColor()));
+        self.outline.setBorderWidth(3.);
+        self.annotation
+            .setFrame_display(rect(bounds.x, bounds.y, bounds.width, bounds.height), true);
+        self.annotation.orderFrontRegardless();
+        CATransaction::commit();
     }
 
     #[allow(clippy::too_many_arguments)]

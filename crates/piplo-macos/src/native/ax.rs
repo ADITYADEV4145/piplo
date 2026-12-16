@@ -1,0 +1,426 @@
+use objc2_application_services::{
+    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXObserver, AXUIElement, AXValue,
+    AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFString,
+    CFType, CGPoint, CGSize, kCFRunLoopDefaultMode,
+};
+use objc2_core_graphics::{
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer,
+    kCGWindowNumber, kCGWindowOwnerPID,
+};
+use piplo_perception::{
+    Element, MAX_ELEMENTS, MAX_LABEL_BYTES, Observation, Rect, Role, Scope, Source, Window,
+};
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_DEPTH: usize = 9;
+const BUDGET: Duration = Duration::from_millis(200);
+const FALLBACK: Duration = Duration::from_millis(400);
+const STEP: Duration = Duration::from_millis(40);
+static READER_BUSY: AtomicBool = AtomicBool::new(false);
+pub(super) type Reply = Result<Observation, &'static str>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Selection {
+    pub pid: i32,
+    pub started: u64,
+    pub generation: u64,
+}
+
+pub(super) struct Reader {
+    canceled: Arc<AtomicBool>,
+    reply: Arc<Mutex<Option<Reply>>>,
+}
+
+impl Reader {
+    pub(super) fn start(selection: Selection) -> std::io::Result<Self> {
+        if READER_BUSY.swap(true, Ordering::AcqRel) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let canceled = Arc::new(AtomicBool::new(false));
+        let reply = Arc::new(Mutex::new(None));
+        let (worker_cancel, worker_reply) = (canceled.clone(), reply.clone());
+        let lease = WorkerLease;
+        thread::Builder::new()
+            .name("piplo-ax".into())
+            .spawn(move || {
+                let _lease = lease;
+                read(selection, &worker_cancel, &worker_reply);
+            })?;
+        Ok(Self { canceled, reply })
+    }
+
+    pub(super) fn take(&self) -> Option<Reply> {
+        self.reply.try_lock().ok()?.take()
+    }
+}
+
+struct WorkerLease;
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        READER_BUSY.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn trusted(prompt: bool) -> bool {
+    // SAFETY: The optional dictionary uses the documented AX prompt flag.
+    unsafe {
+        if !prompt || AXIsProcessTrusted() {
+            return AXIsProcessTrusted();
+        }
+        let key = CFString::from_str("AXTrustedCheckOptionPrompt");
+        let options = CFDictionary::from_slices(&[&*key], &[CFBoolean::new(true)]);
+        AXIsProcessTrustedWithOptions(Some(options.as_opaque()))
+    }
+}
+
+fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>>) {
+    let publish = |value| {
+        if !canceled.load(Ordering::Relaxed)
+            && let Ok(mut slot) = reply.lock()
+        {
+            *slot = Some(value);
+        }
+    };
+    let app = unsafe { AXUIElement::new_application(selection.pid) };
+    // SAFETY: A positive per-application timeout for all subsequent IPC on this worker.
+    if unsafe { app.set_messaging_timeout(0.035) } != AXError::Success {
+        return publish(Err("Accessibility could not set a safe timeout"));
+    }
+    let Some(window) =
+        attribute(&app, "AXFocusedWindow").and_then(|v| v.downcast::<AXUIElement>().ok())
+    else {
+        return publish(Err(
+            "No focused window; focus a window and start Guide again",
+        ));
+    };
+    let Some(bounds) = bounds(&window) else {
+        return publish(Err("Window geometry is unavailable; refocus and try again"));
+    };
+    let Some(id) = window_id(selection.pid, bounds) else {
+        return publish(Err(
+            "Window identity is ambiguous; separate overlapping windows and retry",
+        ));
+    };
+    let scope = Scope {
+        window: Window {
+            pid: selection.pid,
+            process_started: selection.started,
+            id,
+        },
+        generation: selection.generation,
+    };
+    let dirty = Cell::new(true);
+    let observer = attach(selection.pid, &app, &window, &dirty);
+    let mut revision = 0;
+    let mut next = Instant::now();
+    while !canceled.load(Ordering::Relaxed) {
+        if observer.is_some() {
+            // SAFETY: Core Foundation exports this immutable run-loop mode for the process lifetime.
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, STEP.as_secs_f64(), true);
+        } else if Instant::now() < next {
+            thread::sleep(STEP);
+        }
+        if canceled.load(Ordering::Relaxed) {
+            break;
+        }
+        if !dirty.replace(false) && Instant::now() < next {
+            continue;
+        }
+        let started = Instant::now();
+        if !trusted(false) {
+            publish(Err(
+                "Accessibility access lost; grant access and restart Guide",
+            ));
+            break;
+        }
+        if !attribute(&app, "AXFocusedWindow")
+            .is_some_and(|focused| *focused == *AsRef::<CFType>::as_ref(&*window))
+        {
+            publish(Err(
+                "Window changed; choose Guide again to select the new window",
+            ));
+            break;
+        }
+        let Some(window_bounds) = self::bounds(&window) else {
+            publish(Err("The selected window is unavailable"));
+            break;
+        };
+        if window_id(selection.pid, window_bounds) != Some(id) {
+            publish(Err("The selected window is no longer unambiguous"));
+            break;
+        }
+        match elements(&window, started + BUDGET, canceled) {
+            Some(elements) => {
+                revision += 1;
+                publish(Ok(Observation {
+                    scope,
+                    revision,
+                    sampled: started,
+                    window_bounds,
+                    elements,
+                }));
+            }
+            None => publish(Err(
+                "Accessibility tree was too large or too slow; try a simpler window",
+            )),
+        }
+        next = Instant::now() + FALLBACK;
+    }
+    drop(observer);
+}
+
+fn attach(
+    pid: i32,
+    app: &AXUIElement,
+    window: &AXUIElement,
+    dirty: &Cell<bool>,
+) -> Option<CFRetained<AXObserver>> {
+    let mut observer = ptr::null_mut();
+    // SAFETY: Output is AXObserverRef; callback only runs on this worker's run loop.
+    let status = unsafe { AXObserver::create(pid, Some(notified), NonNull::from(&mut observer)) };
+    if status != AXError::Success {
+        return None;
+    }
+    // SAFETY: Successful Create transfers ownership. The worker drops the observer before dirty.
+    let observer = unsafe { CFRetained::from_raw(NonNull::new(observer)?) };
+    let context = ptr::from_ref(dirty).cast_mut().cast();
+    let mut registered = false;
+    for (element, notification) in [
+        (app, "AXFocusedWindowChanged"),
+        (window, "AXWindowMoved"),
+        (window, "AXWindowResized"),
+        (window, "AXUIElementDestroyed"),
+        (window, "AXLayoutChanged"),
+    ] {
+        // SAFETY: refcon stays alive until the observer and its source are dropped.
+        registered |= unsafe {
+            observer.add_notification(element, &CFString::from_str(notification), context)
+        } == AXError::Success;
+    }
+    if !registered {
+        return None;
+    }
+    // SAFETY: The retained source is owned by this observer and registered on the current thread.
+    unsafe {
+        CFRunLoop::current()?.add_source(Some(&observer.run_loop_source()), kCFRunLoopDefaultMode);
+    }
+    Some(observer)
+}
+
+unsafe extern "C-unwind" fn notified(
+    _: NonNull<AXObserver>,
+    _: NonNull<AXUIElement>,
+    _: NonNull<CFString>,
+    context: *mut c_void,
+) {
+    // SAFETY: Only attach installs this callback with its live worker-local Cell.
+    unsafe { &*context.cast::<Cell<bool>>() }.set(true);
+}
+
+fn elements(
+    window: &CFRetained<AXUIElement>,
+    deadline: Instant,
+    canceled: &AtomicBool,
+) -> Option<Vec<Element>> {
+    let mut stack = vec![(window.clone(), 0)];
+    let mut visited = 0;
+    let mut result = Vec::new();
+    while let Some((node, depth)) = stack.pop() {
+        if Instant::now() >= deadline || canceled.load(Ordering::Relaxed) || visited == MAX_ELEMENTS
+        {
+            return None;
+        }
+        visited += 1;
+        let Some(role) = text(&node, "AXRole") else {
+            continue;
+        };
+        if matches!(
+            role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSecureTextField"
+        ) {
+            continue;
+        }
+        let kind = match role.as_str() {
+            "AXRow" => Role::Row,
+            "AXStaticText" => Role::Label,
+            "AXButton" => Role::Button,
+            _ => Role::Other,
+        };
+        if kind != Role::Other {
+            let label = text(&node, "AXTitle")
+                .filter(|title| !title.is_empty())
+                .or_else(|| text(&node, "AXDescription").filter(|title| !title.is_empty()));
+            if let Some(label) = label
+                && let Some(bounds) = bounds(&node)
+            {
+                result.push(Element {
+                    role: kind,
+                    label,
+                    bounds,
+                    enabled: attribute(&node, "AXEnabled")
+                        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::value)),
+                    operations: Vec::new(),
+                    source: Source::Accessibility,
+                    confidence: 1.0,
+                });
+            }
+        }
+        if depth < MAX_DEPTH {
+            let room = MAX_ELEMENTS - visited - stack.len();
+            if let Some(children) = children(&node, room + 1) {
+                if children.len() > room {
+                    return None;
+                }
+                for child in children.iter() {
+                    if let Ok(child) = child.downcast::<AXUIElement>() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    (Instant::now() < deadline).then_some(result)
+}
+
+fn attribute(node: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
+    let mut value = ptr::null();
+    // SAFETY: Copy writes a +1 CF object to this correctly typed output on success.
+    let status =
+        unsafe { node.copy_attribute_value(&CFString::from_str(name), NonNull::from(&mut value)) };
+    if status != AXError::Success {
+        return None;
+    }
+    Some(unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) })
+}
+
+fn text(node: &AXUIElement, name: &str) -> Option<String> {
+    let value = attribute(node, name)?.downcast::<CFString>().ok()?;
+    if usize::try_from(value.length()).ok()? > MAX_LABEL_BYTES {
+        return None;
+    }
+    let value = value.to_string();
+    (value.len() <= MAX_LABEL_BYTES).then_some(value)
+}
+
+fn children(node: &AXUIElement, limit: usize) -> Option<CFRetained<CFArray<CFType>>> {
+    let mut values = ptr::null();
+    // SAFETY: The documented children attribute returns a bounded +1 array on success.
+    let status = unsafe {
+        node.copy_attribute_values(
+            &CFString::from_str("AXChildren"),
+            0,
+            limit as isize,
+            NonNull::from(&mut values),
+        )
+    };
+    if status != AXError::Success {
+        return None;
+    }
+    Some(unsafe {
+        CFRetained::cast_unchecked(CFRetained::from_raw(NonNull::new(values.cast_mut())?))
+    })
+}
+
+fn bounds(node: &AXUIElement) -> Option<Rect> {
+    let point = attribute(node, "AXPosition")?.downcast::<AXValue>().ok()?;
+    let size = attribute(node, "AXSize")?.downcast::<AXValue>().ok()?;
+    let mut position = CGPoint::ZERO;
+    let mut dimensions = CGSize::ZERO;
+    // SAFETY: Each output has the requested AXValue ABI; the API checks its tag.
+    if !unsafe {
+        point.value(AXValueType::CGPoint, NonNull::from(&mut position).cast())
+            && size.value(AXValueType::CGSize, NonNull::from(&mut dimensions).cast())
+    } {
+        return None;
+    }
+    let rect = Rect {
+        x: position.x,
+        y: position.y,
+        width: dimensions.width,
+        height: dimensions.height,
+    };
+    rect.valid().then_some(rect)
+}
+
+fn window_id(pid: i32, bounds: Rect) -> Option<u32> {
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    let mut found = None;
+    // SAFETY: Window info arrays contain CF dictionaries, which are CFType values.
+    let list = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(list) };
+    for item in list.iter() {
+        let Some(info) = item.downcast_ref::<CFDictionary>() else {
+            continue;
+        };
+        // SAFETY: Core Graphics exports these CFString keys; the values are type checked below.
+        let (owner, layer, geometry, id) = unsafe {
+            (
+                kCGWindowOwnerPID,
+                kCGWindowLayer,
+                kCGWindowBounds,
+                kCGWindowNumber,
+            )
+        };
+        if number(info, owner) != Some(f64::from(pid)) || number(info, layer) != Some(0.) {
+            continue;
+        }
+        let Some(frame) = entry(info, geometry).and_then(CFType::downcast_ref::<CFDictionary>)
+        else {
+            continue;
+        };
+        if [
+            ("X", bounds.x),
+            ("Y", bounds.y),
+            ("Width", bounds.width),
+            ("Height", bounds.height),
+        ]
+        .into_iter()
+        .all(|(key, value)| {
+            number(frame, &CFString::from_str(key)).is_some_and(|n| (n - value).abs() <= 0.5)
+        }) {
+            if found.is_some() {
+                return None;
+            }
+            found = number(info, id)
+                .filter(|id| *id >= 1.0 && *id <= f64::from(u32::MAX))
+                .map(|id| id as u32);
+        }
+    }
+    found
+}
+
+fn entry<'a>(dictionary: &'a CFDictionary, key: &CFString) -> Option<&'a CFType> {
+    // SAFETY: Core Graphics provides CFType values which remain live with the dictionary.
+    unsafe {
+        dictionary
+            .value(ptr::from_ref(key).cast())
+            .cast::<CFType>()
+            .as_ref()
+    }
+}
+
+fn number(dictionary: &CFDictionary, key: &CFString) -> Option<f64> {
+    let mut output = 0.;
+    let number = entry(dictionary, key)?.downcast_ref::<CFNumber>()?;
+    // SAFETY: The destination is a double of the type requested.
+    unsafe { number.value(CFNumberType::Float64Type, ptr::from_mut(&mut output).cast()) }
+        .then_some(output)
+}

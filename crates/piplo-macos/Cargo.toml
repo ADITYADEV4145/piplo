@@ -11,7 +11,11 @@ piplo-fixtures = { path = "../piplo-fixtures" }
 piplo-runtime = { path = "../piplo-runtime" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+piplo-perception = { path = "../piplo-perception" }
 objc2 = "=0.6.5"
+objc2-application-services = { version = "=0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc", "objc2-core-graphics"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGGeometry", "CGWindow"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std", "NSAccessibility", "NSAccessibilityProtocols", "NSAppearance", "NSApplication",
     "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor",
@@ -21,7 +25,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
+    "std", "NSArray", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry",
     "NSNotification", "NSRunLoop", "NSString", "NSTimer", "NSUserDefaults", "NSValue",
 ] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [

@@ -1,6 +1,8 @@
 //! AppKit entry points and run-loop ownership.
 #![allow(unsafe_code)]
 
+mod ax;
+mod guide;
 mod menu;
 mod panel;
 mod shortcuts;
@@ -81,6 +83,10 @@ struct State {
     frames: Option<(Retained<CADisplayLink>, Instant)>,
     worker: Option<DelayedWorker>,
     poll_timer: Option<Retained<NSTimer>>,
+    guide: Option<guide::Session>,
+    guide_timer: Option<Retained<NSTimer>>,
+    guide_generation: u64,
+    guide_notice: Option<&'static str>,
     previous_app: Option<Retained<NSRunningApplication>>,
     visible: bool,
     shutting_down: bool,
@@ -101,13 +107,23 @@ define_class!(
         #[unsafe(method(stop:))]
         fn stop(&self, _sender: Option<&AnyObject>) { self.dismiss(true, true); }
 
+        #[unsafe(method(guide:))]
+        fn guide(&self, _sender: Option<&AnyObject>) { self.start_guide(); }
+
+        #[unsafe(method(pollGuide:))]
+        fn poll_guide(&self, _timer: &NSTimer) { self.update_guide(); }
+
         #[unsafe(method(submit:))]
         fn submit(&self, _sender: Option<&AnyObject>) {
             let mut state = self.ivars().borrow_mut();
             if state.shutting_down || !state.visible { return; }
             let entered = state.panels.field.stringValue().to_string();
             state.panels.field.setStringValue(&NSString::from_str(""));
-            state.demo.submit(&entered);
+            if let Some(guide) = state.guide.as_mut() {
+                guide.submit(&entered);
+            } else if state.guide_notice.is_none() {
+                state.demo.submit(&entered);
+            }
             state.render(false, true, self.mtm());
         }
 
@@ -175,6 +191,10 @@ impl App {
             frames: None,
             worker: None,
             poll_timer: None,
+            guide: None,
+            guide_timer: None,
+            guide_generation: 0,
+            guide_notice: None,
             previous_app: None,
             visible: true,
             shutting_down: false,
@@ -211,6 +231,7 @@ impl App {
         if state.shutting_down {
             return;
         }
+        state.stop_guide();
         state.remember_focus();
         state.visible = true;
         state.demo.open();
@@ -239,6 +260,7 @@ impl App {
             return;
         }
         state.demo.stop();
+        state.stop_guide();
         if !collapse && let Some(worker) = state.worker.as_mut() {
             worker.request_shutdown();
         }
@@ -252,11 +274,78 @@ impl App {
         }
     }
 
+    fn start_guide(&self) {
+        let mtm = self.mtm();
+        let mut state = self.ivars().borrow_mut();
+        if state.shutting_down {
+            return;
+        }
+        state.stop_guide();
+        state.stop_frames();
+        state.remember_focus();
+        state.demo.open();
+        state.visible = true;
+        state.panels.clear_input();
+        state.guide_generation = state.guide_generation.saturating_add(1);
+        if !ax::trusted(true) {
+            state.guide_notice =
+                Some("Guide needs Accessibility · Allow in System Settings and retry");
+        } else {
+            match guide::Session::start(state.guide_generation) {
+                Ok(guide) => {
+                    state.guide = Some(guide);
+                    // SAFETY: Timer targets a selector taking the timer on this application's main run loop.
+                    let timer = unsafe {
+                        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                            0.06,
+                            self,
+                            sel!(pollGuide:),
+                            None,
+                            true,
+                        )
+                    };
+                    unsafe {
+                        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                    }
+                    state.guide_timer = Some(timer);
+                }
+                Err(message) => state.guide_notice = Some(message),
+            }
+        }
+        state.render(true, false, mtm);
+        if state.guide.is_some() {
+            state.panels.focus();
+        }
+    }
+
+    fn update_guide(&self) {
+        let mut state = self.ivars().borrow_mut();
+        let Some(guide) = state.guide.as_mut() else {
+            return;
+        };
+        let reply = guide.poll();
+        let diagnostics = guide.diagnostics();
+        state
+            .menus
+            .guide_status
+            .setTitle(&NSString::from_str(&diagnostics));
+        match reply {
+            Ok(true) => state.render_guide(self.mtm()),
+            Ok(false) => {}
+            Err(message) => {
+                state.stop_guide();
+                state.guide_notice = Some(message);
+                state.render_guide(self.mtm());
+            }
+        }
+    }
+
     fn start_delay(&self) {
         let mut state = self.ivars().borrow_mut();
         if state.shutting_down || state.worker.is_some() {
             return;
         }
+        state.stop_guide();
         let Some(job) = state.demo.start_delayed() else {
             return;
         };
@@ -391,6 +480,7 @@ impl App {
         }
         state.shutting_down = true;
         state.demo.stop();
+        state.stop_guide();
         state.panels.clear_input();
         state.panels.hide();
         state.restore_focus(true);
@@ -417,6 +507,28 @@ impl State {
     fn render(&self, choose_display: bool, animate: bool, mtm: MainThreadMarker) {
         self.panels
             .render(self.demo.view(), choose_display, animate, mtm);
+        self.render_guide(mtm);
+    }
+
+    fn render_guide(&self, mtm: MainThreadMarker) {
+        if let Some(guide) = self.guide.as_ref() {
+            self.panels.guide_status(&guide.status);
+            self.panels.guide_outline(guide.outline, mtm);
+        } else if let Some(notice) = self.guide_notice {
+            self.panels.guide_status(notice);
+            self.panels.guide_outline(None, mtm);
+        }
+    }
+
+    fn stop_guide(&mut self) {
+        self.guide = None;
+        self.guide_notice = None;
+        if let Some(timer) = self.guide_timer.take() {
+            timer.invalidate();
+        }
+        self.menus
+            .guide_status
+            .setTitle(&NSString::from_str("Guide idle"));
     }
 
     fn stop_frames(&mut self) {

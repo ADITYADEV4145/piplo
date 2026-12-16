@@ -16,6 +16,7 @@ use objc2_foundation::NSString;
 pub(super) struct Menus {
     item: Retained<NSStatusItem>,
     ask: Retained<NSMenuItem>,
+    guide: Retained<NSMenuItem>,
     stop: Retained<NSMenuItem>,
     quit: Retained<NSMenuItem>,
     shortcuts: [Retained<NSMenuItem>; ASK_OPTIONS.len()],
@@ -24,6 +25,7 @@ pub(super) struct Menus {
     pub(super) metrics: [Retained<NSMenuItem>; 2],
     pub(super) worker_status: Retained<NSMenuItem>,
     pub(super) delay: Retained<NSMenuItem>,
+    pub(super) guide_status: Retained<NSMenuItem>,
 }
 
 impl Menus {
@@ -33,10 +35,11 @@ impl Menus {
             button.setTitle(&NSString::from_str("Piplo"));
         }
         let root = menu(mtm);
-        root.addItem(&disabled("Piplo · Offline Demo", mtm));
+        root.addItem(&disabled("Piplo · Offline", mtm));
         let ask = menu_item("Ask…", mtm);
         root.addItem(&ask);
-        root.addItem(&disabled("Guide — live desktop not available in Demo", mtm));
+        let guide = menu_item("Guide focused window…", mtm);
+        root.addItem(&guide);
         let stop = menu_item("Stop", mtm);
         root.addItem(&stop);
         root.addItem(&NSMenuItem::separatorItem(mtm));
@@ -65,6 +68,8 @@ impl Menus {
         }
         let worker_status = disabled("Fixture planner idle", mtm);
         diagnostics.addItem(&worker_status);
+        let guide_status = disabled("Guide idle", mtm);
+        diagnostics.addItem(&guide_status);
         let delay = menu_item("Run 10-second delayed planner", mtm);
         diagnostics.addItem(&delay);
         let diagnostics_item = menu_item("Diagnostics", mtm);
@@ -77,6 +82,7 @@ impl Menus {
         Self {
             item,
             ask,
+            guide,
             stop,
             delay,
             quit,
@@ -85,6 +91,7 @@ impl Menus {
             stop_status,
             metrics,
             worker_status,
+            guide_status,
         }
     }
 
@@ -93,6 +100,7 @@ impl Menus {
         unsafe {
             for (item, action) in [
                 (&self.ask, sel!(ask:)),
+                (&self.guide, sel!(guide:)),
                 (&self.stop, sel!(stop:)),
                 (&self.delay, sel!(delay:)),
                 (&self.quit, sel!(quit:)),
