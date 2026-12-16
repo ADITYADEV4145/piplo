@@ -1,3 +1,4 @@
+use super::cloud_planner::CloudPlanner;
 use super::local_planner::LocalPlanner;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak, autoreleasepool};
@@ -16,6 +17,10 @@ use objc2_foundation::{
 };
 use piplo_audio::{Drain, Resampler, Waveform, macos::Capture};
 use piplo_perception::{Scope, Window};
+use piplo_providers::{
+    Profile,
+    ledger::{Ledger, Unit},
+};
 use piplo_speech::{
     Moonshine, Outcome, Plan, Segment, Segmenter, StopDetector, Turn, complete_endpoint,
 };
@@ -258,6 +263,9 @@ struct State {
     held: Option<(Plan, Instant, Option<Instant>)>,
     delay: bool,
     local: Option<LocalPlanner>,
+    cloud: CloudPlanner,
+    cloud_receipt: Option<(Ledger, u64, Unit)>,
+    profile: Retained<NSTextField>,
 }
 
 impl State {
@@ -285,6 +293,8 @@ impl State {
             self.indicator.setStringValue(&ns("Microphone off"));
         }
         self.turn.stop();
+        self.cloud.stop();
+        self.cloud_receipt = None;
         if let Some(local) = &mut self.local {
             local.stop();
         }
@@ -351,6 +361,8 @@ impl State {
     }
 
     fn submit(&mut self, text: &str, last_voice: Option<Instant>) {
+        self.cloud.stop();
+        self.cloud_receipt = None;
         if let Some(local) = &mut self.local {
             local.stop();
         }
@@ -378,6 +390,11 @@ impl State {
             }
             Outcome::Choose => {
                 self.held = None;
+                if self.cloud.profile() != Profile::Offline && LocalPlanner::accepts(text) {
+                    let preview = self.cloud.preview(text, self.scope);
+                    self.message(&preview);
+                    return;
+                }
                 if let Some(local) = &mut self.local
                     && LocalPlanner::accepts(text)
                 {
@@ -423,6 +440,8 @@ impl State {
             if onset != self.onset && shared.signal.load(Ordering::Acquire) != STOP {
                 self.onset = onset;
                 self.turn.interrupt();
+                self.cloud.stop();
+                self.cloud_receipt = None;
                 self.held = None;
                 if let Some(local) = &mut self.local {
                     local.stop();
@@ -474,6 +493,9 @@ impl State {
         {
             self.message(&status);
         }
+        if let Some(status) = self.cloud.tick(self.scope) {
+            self.message(&status);
+        }
         let now = Instant::now();
         if let Some((plan, due, last_voice)) = self.held
             && now >= due
@@ -511,6 +533,13 @@ impl State {
                 _ => return,
             }
             self.message("Fixture result observed");
+            if let Some((ledger, day, unit)) = self.cloud_receipt.take() {
+                let _ = std::thread::Builder::new().spawn(move || {
+                    if ledger.verified(day, unit).is_err() {
+                        eprintln!("Could not record verified provider completion.");
+                    }
+                });
+            }
             if let Some(at) = last_voice {
                 println!(
                     "voice_last_voiced_to_dispatch_ns={}",
@@ -579,6 +608,30 @@ define_class!(
         fn end(&self, _: &AnyObject) { self.ivars().borrow_mut().finish(); }
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) { self.ivars().borrow_mut().stop(); }
+        #[unsafe(method(offline:))]
+        fn offline(&self, _: &AnyObject) {
+            self.change_profile(Profile::Offline);
+        }
+        #[unsafe(method(hybrid:))]
+        fn hybrid(&self, _: &AnyObject) {
+            self.change_profile(Profile::Hybrid);
+        }
+        #[unsafe(method(cloud:))]
+        fn cloud(&self, _: &AnyObject) {
+            self.change_profile(Profile::Cloud);
+        }
+        #[unsafe(method(sendPreview:))]
+        fn send_preview(&self, _: &AnyObject) {
+            let mut s = self.ivars().borrow_mut();
+            if s.window.isKeyWindow() && !s.capture.as_ref().is_some_and(|capture| {
+                capture.onset.load(Ordering::Acquire) != s.onset || capture.signal.load(Ordering::Acquire) == STOP
+            }) {
+                let message = s.cloud.send();
+                s.message(message);
+            } else {
+                s.stop();
+            }
+        }
         #[unsafe(method(approveLocal:))]
         fn approve_local(&self, _: &AnyObject) {
             let mut s = self.ivars().borrow_mut();
@@ -589,10 +642,13 @@ define_class!(
                 return;
             }
             let scope = s.scope;
-            if let Some(command) = s.local.as_mut().and_then(|local| local.approve(scope)) {
+            if let Some((command, ledger, day, unit)) = s.cloud.approve(scope) {
+                s.submit(command, None);
+                s.cloud_receipt = Some((ledger, day, unit));
+            } else if let Some(command) = s.local.as_mut().and_then(|local| local.approve(scope)) {
                 s.submit(command, None);
             } else {
-                s.message("No fresh local proposal to approve.");
+                s.message("No fresh proposal to approve.");
             }
         }
         #[unsafe(method(sleep:))]
@@ -615,6 +671,16 @@ define_class!(
     }
 );
 
+impl Controller {
+    fn change_profile(&self, profile: Profile) {
+        let mut state = self.ivars().borrow_mut();
+        state.stop();
+        let scope = state.scope;
+        state.cloud.set_profile(profile, scope);
+        state.profile.setStringValue(&ns(&state.cloud.indicator()));
+    }
+}
+
 pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 1;
@@ -624,7 +690,7 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
         if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return 1;
         }
-        let frame = rect(520., 260.);
+        let frame = rect(520., 370.);
         // SAFETY: Construct the main-thread window subclass with its initialized ivar.
         let window: Retained<VoiceWindow> = unsafe {
             msg_send![super(VoiceWindow::alloc(mtm).set_ivars(RefCell::new(None))),
@@ -650,6 +716,12 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
         let indicator = label("Microphone off", 174.);
         let transcript = label("", 145.);
         let status = label("Type a command; set PIPLO_MOONSHINE_DIR for voice.", 116.);
+        status.setFrame(at(15., 116., 490., 76.));
+        status.setMaximumNumberOfLines(4);
+        let profile = label("Offline · destination: none", 335.);
+        indicator.setFrame(at(15., 235., 490., 24.));
+        transcript.setFrame(at(15., 207., 490., 24.));
+        field.setFrame(at(15., 270., 490., 25.));
         let report = label("No report opened", 87.);
         window.center();
         window.makeKeyAndOrderFront(None);
@@ -675,7 +747,6 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
                 let (decoder, readiness) = decode(PathBuf::from(dir));
                 (Some(decoder), Some(readiness))
             });
-        let opt_in = model_root.is_some();
         let state = State {
             window: window.clone(),
             field: field.clone(),
@@ -693,6 +764,9 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
             delay: false,
             local: model_root
                 .map(|root| LocalPlanner::new(root, NSProcessInfo::processInfo().physicalMemory())),
+            cloud: CloudPlanner::default(),
+            cloud_receipt: None,
+            profile,
         };
         // SAFETY: Bind live main-thread controls to this controller for the duration of app.run().
         let owner: Retained<Controller> = unsafe {
@@ -715,20 +789,21 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
                 ("Stop / Esc", at(378., 44., 115., 32.), sel!(stop:)),
                 ("Hold planner", at(134., 8., 115., 32.), sel!(delay:)),
                 ("Quit", at(378., 8., 115., 32.), sel!(quit:)),
+                ("Approve", at(256., 8., 115., 32.), sel!(approveLocal:)),
+                ("Offline", at(12., 300., 115., 28.), sel!(offline:)),
+                ("Hybrid (Jev)", at(134., 300., 115., 28.), sel!(hybrid:)),
+                ("Cloud (OpenAI)", at(256., 300., 115., 28.), sel!(cloud:)),
+                (
+                    "Send preview",
+                    at(378., 300., 115., 28.),
+                    sel!(sendPreview:),
+                ),
             ] {
                 let button = NSButton::initWithFrame(NSButton::alloc(mtm), pos);
                 button.setTitle(&ns(title));
                 button.setTarget(Some(&owner));
                 button.setAction(Some(action));
                 root.addSubview(&button);
-            }
-            if opt_in {
-                let approve =
-                    NSButton::initWithFrame(NSButton::alloc(mtm), at(256., 8., 115., 32.));
-                approve.setTitle(&ns("Approve"));
-                approve.setTarget(Some(&owner));
-                approve.setAction(Some(sel!(approveLocal:)));
-                root.addSubview(&approve);
             }
             field.setTarget(Some(&owner));
             field.setAction(Some(sel!(typed:)));

@@ -5211,6 +5211,7 @@ dependencies = [
  "piplo-perception",
  "piplo-planner",
  "piplo-policy",
+ "piplo-providers",
  "piplo-runtime",
  "piplo-speech",
 ]

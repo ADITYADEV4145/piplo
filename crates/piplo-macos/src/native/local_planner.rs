@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REPORTS: [Candidate<'static>; 2] = [
+pub(super) const REPORTS: [Candidate<'static>; 2] = [
     Candidate {
         id: CandidateId(1),
         observed_label: "December report",
@@ -249,11 +249,11 @@ impl Drop for LocalPlanner {
     }
 }
 
-fn verified(id: CandidateId) -> bool {
+pub(super) fn verified(id: CandidateId) -> bool {
     REPORTS.iter().any(|report| id == report.id)
 }
 
-fn snapshot(scope: Scope) -> Snapshot<'static> {
+pub(super) fn snapshot(scope: Scope) -> Snapshot<'static> {
     Snapshot {
         binding: Binding { scope, revision: 0 },
         observed: Instant::now(),
@@ -261,7 +261,7 @@ fn snapshot(scope: Scope) -> Snapshot<'static> {
     }
 }
 
-fn command(expected: Expected) -> Option<&'static str> {
+pub(super) fn command(expected: Expected) -> Option<&'static str> {
     match expected {
         Expected::Opened(CandidateId(1)) => Some("open December report"),
         Expected::Opened(CandidateId(2)) => Some("open November report"),
@@ -271,7 +271,7 @@ fn command(expected: Expected) -> Option<&'static str> {
     }
 }
 
-struct Scored(Decision);
+pub(super) struct Scored(pub Decision);
 
 impl DecisionModel for Scored {
     fn capabilities(&self) -> Capabilities {
