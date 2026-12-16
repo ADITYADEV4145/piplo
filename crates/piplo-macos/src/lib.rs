@@ -35,7 +35,12 @@ pub fn run_action_fixture(mode: FixtureMode) -> u8 {
 
 #[cfg(target_os = "macos")]
 pub fn run_voice_fixture(model_root: Option<std::path::PathBuf>) -> u8 {
-    native::run_voice_fixture(model_root)
+    native::run_voice_fixture(model_root, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_call(model_root: Option<std::path::PathBuf>, idle: std::time::Duration) -> u8 {
+    native::run_voice_fixture(model_root, Some(idle))
 }
 
 #[cfg(target_os = "macos")]

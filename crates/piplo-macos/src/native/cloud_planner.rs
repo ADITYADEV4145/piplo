@@ -40,6 +40,14 @@ impl CloudPlanner {
         self.profile
     }
 
+    pub fn awaiting_send(&self) -> bool {
+        matches!(self.pending, Some(Pending::Preview(..)))
+    }
+
+    pub fn awaiting_approval(&self) -> bool {
+        matches!(self.pending, Some(Pending::Approval(..)))
+    }
+
     fn provider(&self) -> Option<Provider> {
         match self.profile {
             Profile::Offline => None,

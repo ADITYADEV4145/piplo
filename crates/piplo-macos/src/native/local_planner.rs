@@ -127,6 +127,10 @@ impl LocalPlanner {
                 .any(|prefix| text.starts_with(prefix))
     }
 
+    pub fn awaiting_approval(&self) -> bool {
+        matches!(self.pending, Some(Pending::Approval(..)))
+    }
+
     pub fn stop(&mut self) {
         if let Some(Pending::Inference(_, _, budget, _) | Pending::Approval(_, budget)) =
             self.pending.take()

@@ -26,6 +26,30 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         },
+        Some("--call") => {
+            let (mut root, mut idle) = (None, None);
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--local-model" if root.is_none() => {
+                        let Some(path) = args.next() else {
+                            return call_usage();
+                        };
+                        root = Some(path.into());
+                    }
+                    "--idle-seconds" if idle.is_none() => {
+                        idle = args
+                            .next()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .filter(|value| (5..=3600).contains(value));
+                        if idle.is_none() {
+                            return call_usage();
+                        }
+                    }
+                    _ => return call_usage(),
+                }
+            }
+            piplo_macos::run_call(root, std::time::Duration::from_secs(idle.unwrap_or(60))).into()
+        }
         Some("--voice-fixture") => match (args.next().as_deref(), args.next(), args.next()) {
             (None, None, None) => piplo_macos::run_voice_fixture(None).into(),
             (Some("--local-model"), Some(root), None) => {
@@ -53,6 +77,12 @@ fn main() -> std::process::ExitCode {
         }
         _ => piplo_macos::run().into(),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn call_usage() -> std::process::ExitCode {
+    eprintln!("Usage: piplo-desktop --call [--local-model ROOT] [--idle-seconds 5..=3600]");
+    std::process::ExitCode::FAILURE
 }
 
 #[cfg(not(target_os = "macos"))]

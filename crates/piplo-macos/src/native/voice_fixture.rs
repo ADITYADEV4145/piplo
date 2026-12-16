@@ -6,10 +6,12 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSControl, NSEvent,
-    NSEventType, NSTextField, NSView, NSWindow, NSWindowDidResignKeyNotification,
-    NSWindowStyleMask, NSWorkspace, NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSTextField, NSView, NSWindow,
+    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
 use objc2_foundation::{
     NSNotification, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
     NSString, NSTimer,
@@ -21,7 +23,8 @@ use piplo_providers::{
     ledger::{Ledger, Unit},
 };
 use piplo_speech::{
-    Moonshine, Outcome, Plan, Segment, Segmenter, StopDetector, Turn, complete_endpoint,
+    Call, Moonshine, Outcome, Plan, PlanKind, Reply, Segment, Segmenter, StopDetector, Turn,
+    complete_endpoint,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -56,6 +59,7 @@ struct CaptureState {
     onset: AtomicU64,
     accepted: AtomicU64,
     lexical_stop: Mutex<Option<Instant>>,
+    speaking: AtomicBool,
     closed: AtomicBool,
     waveform: Mutex<[f32; 24]>,
     error: Mutex<Option<String>>,
@@ -120,8 +124,8 @@ fn decode(path: PathBuf) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
     (jobs, readiness)
 }
 
-fn capture(shared: Arc<CaptureState>, inbox: Decoder, listening: bool) {
-    let result = capture_inner(&shared, &inbox, listening);
+fn capture(shared: Arc<CaptureState>, inbox: Decoder, listening: bool, call: bool) {
+    let result = capture_inner(&shared, &inbox, listening, call);
     if let Err(error) = result {
         shared.signal.store(STOP, Ordering::Release);
         *shared.error.lock().expect("capture error") = Some(error);
@@ -133,6 +137,7 @@ fn capture_inner(
     shared: &Arc<CaptureState>,
     inbox: &Decoder,
     listening: bool,
+    call: bool,
 ) -> Result<(), String> {
     if shared.signal.load(Ordering::Acquire) != LIVE {
         return Ok(());
@@ -142,9 +147,19 @@ fn capture_inner(
     let mut segmenter = Segmenter::default();
     let mut waveform = Waveform::default();
     let detector = StopDetector::default();
+    let mut gated = false;
     let mut publish = |message: Segment<'_>| match message {
-        Segment::Onset | Segment::Continued => {
-            shared.onset.fetch_add(1, Ordering::AcqRel);
+        Segment::Onset => {
+            gated = shared.speaking.load(Ordering::Acquire);
+            if !gated {
+                shared.onset.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Segment::Continued => {
+            gated |= shared.speaking.load(Ordering::Acquire);
+            if !gated {
+                shared.onset.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Segment::Partial { audio, last_voice }
         | Segment::Candidate { audio, last_voice }
@@ -157,6 +172,9 @@ fn capture_inner(
             if phase != DecodePhase::Partial && detector.detects(audio) {
                 *shared.lexical_stop.lock().expect("stop event") = Some(last_voice);
                 shared.signal.store(STOP, Ordering::Release);
+                return;
+            }
+            if gated || shared.speaking.load(Ordering::Acquire) {
                 return;
             }
             let mut slot = inbox.lock().expect("speech mailbox");
@@ -229,8 +247,9 @@ fn capture_inner(
             }
             check = now;
         }
-        if (listening && now.duration_since(last_activity) >= Duration::from_secs(12))
-            || now.duration_since(started) >= Duration::from_secs(60)
+        if !call
+            && ((listening && now.duration_since(last_activity) >= Duration::from_secs(12))
+                || now.duration_since(started) >= Duration::from_secs(60))
         {
             break;
         }
@@ -244,6 +263,13 @@ fn capture_inner(
     drain.clear();
     *shared.waveform.lock().expect("waveform") = [0.; 24];
     Ok(())
+}
+
+enum Approval {
+    Plan(Plan),
+    Send,
+    Cloud,
+    Local,
 }
 
 struct State {
@@ -265,6 +291,11 @@ struct State {
     cloud: CloudPlanner,
     cloud_receipt: Option<(Ledger, u64, Unit)>,
     profile: Retained<NSTextField>,
+    call_idle: Option<Duration>,
+    call: Option<Call<Approval>>,
+    speech: Option<Retained<AVSpeechSynthesizer>>,
+    speech_until: Option<Instant>,
+    speech_tail: Option<Instant>,
 }
 
 impl State {
@@ -272,7 +303,53 @@ impl State {
         self.status.setStringValue(&ns(message));
     }
 
+    fn speak(&mut self, text: &str) {
+        if self.call.is_none() || self.audio_changed() {
+            return;
+        }
+        if let (Some(speech), Some(capture)) = (&self.speech, &self.capture) {
+            capture.speaking.store(true, Ordering::Release);
+            self.speech_until = Some(Instant::now() + Duration::from_millis(300));
+            self.speech_tail = None;
+            // SAFETY: Owned synthesizer and immutable utterance, accessed on the main thread.
+            unsafe {
+                speech.speakUtterance(&AVSpeechUtterance::speechUtteranceWithString(&ns(text)));
+            }
+        }
+    }
+
+    fn silence(&mut self) {
+        if let Some(speech) = &self.speech {
+            // SAFETY: Accessed on the main thread.
+            unsafe { speech.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate) };
+        }
+        self.speech_until = None;
+        self.speech_tail = None;
+        if let Some(capture) = &self.capture {
+            capture.speaking.store(false, Ordering::Release);
+        }
+    }
+
+    fn audio_changed(&self) -> bool {
+        self.capture.as_ref().is_some_and(|capture| {
+            capture.onset.load(Ordering::Acquire) != self.onset
+                || capture.signal.load(Ordering::Acquire) != LIVE
+        })
+    }
+
+    fn offer(&mut self, proposal: Approval, prompt: &str) {
+        if self.audio_changed() {
+            return;
+        }
+        if let Some(call) = &mut self.call {
+            call.offer(proposal, Instant::now());
+            self.speak(prompt);
+        }
+    }
+
     fn stop(&mut self) {
+        self.call = None;
+        self.silence();
         if let Some(capture) = &self.capture {
             capture.signal.store(STOP, Ordering::Release);
             if let Some(decoder) = &self.decoder {
@@ -341,13 +418,31 @@ impl State {
         let shared = Arc::new(CaptureState::default());
         self.onset = 0;
         self.capture = Some(shared.clone());
-        self.indicator.setStringValue(&ns(if listening {
+        self.indicator.setStringValue(&ns(if self.call.is_some() {
+            "ON CALL · MIC ON"
+        } else if listening {
             "MIC ON · Session listening · End in this window"
         } else {
             "MIC ON · Push to talk"
         }));
         self.message("Listening locally");
-        std::thread::spawn(move || capture(shared, decoder, listening));
+        let call = self.call.is_some();
+        std::thread::spawn(move || capture(shared, decoder, listening, call));
+    }
+
+    fn toggle_call(&mut self) {
+        if self.call.is_some() {
+            self.stop();
+            self.message("Call ended.");
+        } else if self.capture.is_none()
+            && let Some(idle) = self.call_idle
+        {
+            self.call = Some(Call::new(Instant::now(), idle));
+            self.start(true);
+            if self.capture.is_none() {
+                self.call = None;
+            }
+        }
     }
 
     fn finish(&mut self) {
@@ -368,6 +463,14 @@ impl State {
         let now = Instant::now();
         match self.turn.submit(text, now) {
             Outcome::Planned(plan) => {
+                if self.call.is_some()
+                    && let PlanKind::Open(report) = plan.kind
+                {
+                    let prompt = format!("Open the {report:?} report? Please confirm.");
+                    self.message(&prompt);
+                    self.offer(Approval::Plan(plan), &prompt);
+                    return;
+                }
                 let due = now
                     + if self.delay {
                         Duration::from_secs(2)
@@ -392,6 +495,10 @@ impl State {
                 if self.cloud.profile() != Profile::Offline && LocalPlanner::accepts(text) {
                     let preview = self.cloud.preview(text, self.scope);
                     self.message(&preview);
+                    if self.cloud.awaiting_send() {
+                        let destination = self.cloud.indicator();
+                        self.offer(Approval::Send, &format!("{destination}. Send this request and the report titles? Please confirm."));
+                    }
                     return;
                 }
                 if let Some(local) = &mut self.local
@@ -404,17 +511,108 @@ impl State {
                 self.message(
                     "Which report: December or November? Say 'open December' or 'open November'.",
                 );
+                self.speak("Which report, December or November?");
             }
-            _ => self.message("No clear command. Try 'open December' or 'show me November'."),
+            _ => {
+                self.message("No clear command. Try 'open December' or 'show me November'.");
+                self.speak("Please name the report.");
+            }
+        }
+    }
+
+    fn committed(&mut self, id: u64, text: &str, at: Instant) {
+        let now = Instant::now();
+        match self.call.as_mut().map(|call| call.reply(id, text, now)) {
+            Some(Reply::Ignore) => {}
+            Some(Reply::Reject) => {
+                self.turn.stop();
+                self.cloud.stop();
+                if let Some(local) = &mut self.local {
+                    local.stop();
+                }
+                self.message("Proposal rejected.");
+                self.speak("Cancelled.");
+            }
+            Some(Reply::Approve(approval)) => {
+                if !self.window.isKeyWindow() || self.audio_changed() {
+                    self.stop();
+                    return;
+                }
+                match approval {
+                    Approval::Plan(plan) => self.held = Some((plan, now, Some(at))),
+                    Approval::Send => {
+                        let status = self.cloud.send();
+                        self.message(status);
+                        self.speak(status);
+                    }
+                    Approval::Cloud | Approval::Local => {
+                        let command = match approval {
+                            Approval::Cloud => self
+                                .cloud
+                                .approve(self.scope)
+                                .map(|(text, ledger, day, unit)| (text, Some((ledger, day, unit)))),
+                            Approval::Local => self
+                                .local
+                                .as_mut()
+                                .and_then(|local| local.approve(self.scope))
+                                .map(|text| (text, None)),
+                            _ => unreachable!(),
+                        };
+                        if let Some((text, receipt)) = command {
+                            if let Outcome::Planned(plan) = self.turn.submit(text, now) {
+                                self.held = Some((plan, now, Some(at)));
+                                self.cloud_receipt = receipt;
+                            }
+                        } else {
+                            self.message("No fresh proposal to approve.");
+                            self.speak("That proposal expired.");
+                        }
+                    }
+                }
+            }
+            Some(Reply::Request) => {
+                self.turn.interrupt();
+                self.submit(text, Some(at));
+            }
+            None => self.submit(text, Some(at)),
         }
     }
 
     fn tick(&mut self) {
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.expired(Instant::now()))
+        {
+            self.stop();
+            self.message("Call ended after inactivity.");
+        }
+        let now = Instant::now();
+        if self.speech_until.is_some_and(|until| now >= until) {
+            // SAFETY: This synthesizer is owned by the main-thread controller.
+            if self
+                .speech
+                .as_ref()
+                .is_some_and(|speech| unsafe { speech.isSpeaking() })
+            {
+                self.speech_tail = None;
+            } else {
+                self.speech_tail
+                    .get_or_insert(now + Duration::from_millis(200));
+            }
+        }
+        if self.speech_tail.is_some_and(|until| now >= until) {
+            self.silence();
+        }
         if let Some(readiness) = &self.readiness {
             match readiness.try_recv() {
                 Ok(Ok(())) => {
                     self.readiness = None;
-                    self.message("Local Moonshine ready. Hold to talk or type.");
+                    self.message(if self.call_idle.is_some() {
+                        "Local Moonshine ready. Start a call with Command-Shift-K."
+                    } else {
+                        "Local Moonshine ready. Hold to talk or type."
+                    });
                 }
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.readiness = None;
@@ -438,14 +636,23 @@ impl State {
             let onset = shared.onset.load(Ordering::Acquire);
             if onset != self.onset && shared.signal.load(Ordering::Acquire) != STOP {
                 self.onset = onset;
-                self.turn.interrupt();
-                self.cloud.stop();
+                self.silence();
+                let keep_approval = self
+                    .call
+                    .as_mut()
+                    .is_some_and(|call| call.onset(onset, Instant::now()));
                 self.cloud_receipt = None;
                 self.held = None;
-                if let Some(local) = &mut self.local {
-                    local.stop();
+                if !keep_approval {
+                    self.turn.interrupt();
+                    self.cloud.stop();
+                    if let Some(local) = &mut self.local {
+                        local.stop();
+                    }
                 }
-                self.message("Speech detected; pending dispatch paused.");
+                if !keep_approval {
+                    self.message("Speech detected; pending dispatch paused.");
+                }
             }
             if let Some(error) = shared.error.lock().expect("capture error").take() {
                 self.stop();
@@ -460,8 +667,13 @@ impl State {
                         .into_iter()
                         .map(|x| glyphs[(x * 8.).ceil() as usize])
                         .collect();
+                    let mode = if self.call.is_some() {
+                        "ON CALL · MIC ON"
+                    } else {
+                        "MIC ON"
+                    };
                     self.indicator
-                        .setStringValue(&ns(&format!("MIC ON  {wave}")));
+                        .setStringValue(&ns(&format!("{mode}  {wave}")));
                 }
                 if let Some((id, text)) = shared.partial.lock().expect("partial reply").take()
                     && id == onset
@@ -480,7 +692,7 @@ impl State {
                 {
                     self.transcript
                         .setStringValue(&ns(&format!("Heard: {text}")));
-                    self.submit(&text, Some(at));
+                    self.committed(id, &text, at);
                 }
             }
             if shared.closed.load(Ordering::Acquire) && Arc::strong_count(&shared) == 2 {
@@ -490,10 +702,23 @@ impl State {
         if let Some(local) = &mut self.local
             && let Some(status) = local.tick(self.scope)
         {
+            let proposal = local.awaiting_approval();
             self.message(&status);
+            if proposal {
+                let prompt = status.trim_end_matches(" · click Approve");
+                self.offer(Approval::Local, &format!("{prompt}. Please confirm."));
+            } else {
+                self.speak("No local proposal.");
+            }
         }
         if let Some(status) = self.cloud.tick(self.scope) {
             self.message(&status);
+            if self.cloud.awaiting_approval() {
+                let prompt = status.trim_end_matches(" · click Approve");
+                self.offer(Approval::Cloud, &format!("{prompt}. Please confirm."));
+            } else {
+                self.speak("No provider proposal.");
+            }
         }
         let now = Instant::now();
         if let Some((plan, due, last_voice)) = self.held
@@ -532,6 +757,11 @@ impl State {
                 _ => return,
             }
             self.message("Fixture result observed");
+            self.speak(match outcome {
+                Outcome::Opened { .. } => "Report opened.",
+                Outcome::Shown(_) => "Report found.",
+                _ => "Done.",
+            });
             if let Some((ledger, day, unit)) = self.cloud_receipt.take() {
                 let _ = std::thread::Builder::new().spawn(move || {
                     if ledger.verified(day, unit).is_err() {
@@ -564,7 +794,7 @@ define_class!(
             {
                 let mut state = owner.ivars().borrow_mut();
                 if event.keyCode() == 53 { state.stop(); return; }
-                if state.held.is_some() || state.capture.is_some() { state.stop(); }
+                if state.call.is_none() && (state.held.is_some() || state.capture.is_some()) { state.stop(); }
             }
             // SAFETY: Forward the event to its original window class.
             unsafe { msg_send![super(self), sendEvent: event] }
@@ -603,6 +833,8 @@ define_class!(
         fn tick(&self, _: &NSTimer) { self.ivars().borrow_mut().tick(); }
         #[unsafe(method(listen:))]
         fn listen(&self, _: &AnyObject) { self.ivars().borrow_mut().start(true); }
+        #[unsafe(method(toggleCall:))]
+        fn toggle_call(&self, _: &AnyObject) { self.ivars().borrow_mut().toggle_call(); }
         #[unsafe(method(end:))]
         fn end(&self, _: &AnyObject) { self.ivars().borrow_mut().finish(); }
         #[unsafe(method(stop:))]
@@ -622,6 +854,7 @@ define_class!(
         #[unsafe(method(sendPreview:))]
         fn send_preview(&self, _: &AnyObject) {
             let mut s = self.ivars().borrow_mut();
+            if s.call.is_some() { return; }
             if s.window.isKeyWindow() && !s.capture.as_ref().is_some_and(|capture| {
                 capture.onset.load(Ordering::Acquire) != s.onset || capture.signal.load(Ordering::Acquire) == STOP
             }) {
@@ -634,6 +867,7 @@ define_class!(
         #[unsafe(method(approveLocal:))]
         fn approve_local(&self, _: &AnyObject) {
             let mut s = self.ivars().borrow_mut();
+            if s.call.is_some() { return; }
             if !s.window.isKeyWindow() || s.capture.as_ref().is_some_and(|capture| {
                 capture.onset.load(Ordering::Acquire) != s.onset || capture.signal.load(Ordering::Acquire) == STOP
             }) {
@@ -680,7 +914,7 @@ impl Controller {
     }
 }
 
-pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
+pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<Duration>) -> u8 {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("Piplo voice fixture must run on the main thread.");
         return 1;
@@ -700,7 +934,9 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
             initWithContentRect: frame, styleMask: NSWindowStyleMask::Titled,
             backing: NSBackingStoreType::Buffered, defer: false]
         };
-        window.setTitle(&ns(if model_root.is_some() {
+        window.setTitle(&ns(if call_idle.is_some() {
+            "Piplo · Call"
+        } else if model_root.is_some() {
             "Piplo · Local model opt-in · Voice and text"
         } else {
             "Piplo · Deterministic voice and text"
@@ -709,7 +945,9 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
         window.setContentView(Some(&root));
         let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), at(15., 211., 490., 25.));
         field.setPlaceholderString(Some(&ns("Open the December report")));
-        root.addSubview(&field);
+        if call_idle.is_none() {
+            root.addSubview(&field);
+        }
         let label = |text: &str, y| {
             let view = NSTextField::labelWithString(&ns(text), mtm);
             view.setFrame(at(15., y, 490., 24.));
@@ -718,7 +956,14 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
         };
         let indicator = label("Microphone off", 174.);
         let transcript = label("", 145.);
-        let status = label("Type a command; set PIPLO_MOONSHINE_DIR for voice.", 116.);
+        let status = label(
+            if call_idle.is_some() {
+                "Set PIPLO_MOONSHINE_DIR for offline speech recognition."
+            } else {
+                "Type a command; set PIPLO_MOONSHINE_DIR for voice."
+            },
+            116.,
+        );
         status.setFrame(at(15., 116., 490., 76.));
         status.setMaximumNumberOfLines(4);
         let profile = label("Offline · destination: none", 335.);
@@ -770,6 +1015,12 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
             cloud: CloudPlanner::default(),
             cloud_receipt: None,
             profile,
+            call_idle,
+            call: None,
+            // SAFETY: Create, use, and release the synthesizer on the main thread.
+            speech: call_idle.map(|_| unsafe { AVSpeechSynthesizer::new() }),
+            speech_until: None,
+            speech_tail: None,
         };
         // SAFETY: Bind live main-thread controls to this controller for the duration of app.run().
         let owner: Retained<Controller> = unsafe {
@@ -785,7 +1036,29 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
             let hold: Retained<HoldButton> = msg_send![super(HoldButton::alloc(mtm).set_ivars(Weak::new(&owner))),
                 initWithFrame: at(12., 44., 115., 32.)];
             hold.setTitle(&ns("Hold to talk"));
-            root.addSubview(&hold);
+            if call_idle.is_none() {
+                root.addSubview(&hold);
+            }
+            if call_idle.is_some() {
+                let menu = NSMenu::new(mtm);
+                let commands = NSMenu::new(mtm);
+                let entry = NSMenuItem::new(mtm);
+                entry.setTitle(&ns("Call"));
+                entry.setSubmenu(Some(&commands));
+                let toggle = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &ns("Start / End Call"),
+                    Some(sel!(toggleCall:)),
+                    &ns("k"),
+                );
+                toggle.setKeyEquivalentModifierMask(
+                    NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                );
+                toggle.setTarget(Some(&owner));
+                commands.addItem(&toggle);
+                menu.addItem(&entry);
+                app.setMainMenu(Some(&menu));
+            }
             for (title, pos, action) in [
                 ("Session mic", at(134., 44., 115., 32.), sel!(listen:)),
                 ("End mic", at(256., 44., 115., 32.), sel!(end:)),
@@ -802,6 +1075,15 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>) -> u8 {
                     sel!(sendPreview:),
                 ),
             ] {
+                let (title, action) = if call_idle.is_some() {
+                    match title {
+                        "Session mic" => ("Start / End Call", sel!(toggleCall:)),
+                        "End mic" | "Hold planner" | "Approve" | "Send preview" => continue,
+                        _ => (title, action),
+                    }
+                } else {
+                    (title, action)
+                };
                 let button = NSButton::initWithFrame(NSButton::alloc(mtm), pos);
                 button.setTitle(&ns(title));
                 button.setTarget(Some(&owner));
