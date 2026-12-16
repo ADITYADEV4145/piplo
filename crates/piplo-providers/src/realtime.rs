@@ -65,6 +65,10 @@ impl Activity {
     }
 }
 
+pub fn screen_interval(active: bool) -> Duration {
+    Duration::from_secs(if active { 1 } else { 3 })
+}
+
 pub fn configure() -> String {
     let coordinates = || json!({"x":coordinate(), "y":coordinate()});
     json!({
@@ -419,6 +423,12 @@ mod tests {
         activity.heard(now + Duration::from_secs(60));
         assert!(!activity.expired(now + IDLE));
         assert!(activity.expired(now + IDLE + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn idle_screen_capture_slows_without_changing_the_active_rate() {
+        assert_eq!(screen_interval(true), Duration::from_secs(1));
+        assert_eq!(screen_interval(false), Duration::from_secs(3));
     }
 
     #[test]

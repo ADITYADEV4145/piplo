@@ -254,6 +254,7 @@ struct Run {
     playback: Option<(String, Instant, Instant)>,
     jitter: Option<(String, Instant, Vec<f32>)>,
     speech_ended: Option<Instant>,
+    user_speaking: bool,
     user: String,
     request_queued: bool,
     request_started: bool,
@@ -385,6 +386,7 @@ impl Run {
             playback: None,
             jitter: None,
             speech_ended: None,
+            user_speaking: false,
             user: String::new(),
             request_queued: false,
             request_started: false,
@@ -412,6 +414,7 @@ impl Run {
         if self.budget_paused {
             self.mic.pump()?;
             self.drain.clear();
+            panel.wave.setStringValue(&ns_string("Cloud paused"));
             return Ok(());
         }
         self.audio_tick(panel, now)?;
@@ -464,6 +467,10 @@ impl Run {
                 }
                 Event::SpeechStarted(id) => {
                     self.activity.heard(now);
+                    self.user_speaking = true;
+                    if let Some(screen) = &mut self.screen {
+                        screen.refresh();
+                    }
                     if let Some(budget) = &mut self.mic_budget {
                         budget.mark_sent();
                     }
@@ -480,7 +487,7 @@ impl Run {
                     }
                     eprintln!("Skydive: speech started");
                     self.mic.silence();
-                    self.jitter = None;
+                    let unplayed = self.jitter.take();
                     self.speech_ended = None;
                     self.interrupted = self.replying;
                     if self.replying {
@@ -490,6 +497,8 @@ impl Run {
                         let played_ms =
                             now.min(end).saturating_duration_since(start).as_millis() as u64;
                         self.socket.send(&realtime::truncate(&id, played_ms));
+                    } else if let Some((id, _, _)) = unplayed {
+                        self.socket.send(&realtime::truncate(&id, 0));
                     }
                     self.user.clear();
                     self.request_queued = false;
@@ -500,6 +509,7 @@ impl Run {
                     panel.user.setStringValue(&ns_string("You: …"));
                 }
                 Event::SpeechStopped(id) if id == self.item => {
+                    self.user_speaking = false;
                     self.speech_ended = Some(now);
                 }
                 Event::Committed(id)
@@ -745,6 +755,13 @@ impl Run {
             self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
             self.pcm.clear();
             self.last_input = now;
+            panel
+                .wave
+                .setStringValue(&ns_string(if self.playback.is_some() {
+                    "Speaking · Microphone gated"
+                } else {
+                    "Thinking · Microphone gated"
+                }));
             return Ok(());
         }
         for _ in 0..4096 {
@@ -779,11 +796,27 @@ impl Run {
             .map(|v| bars[(8. * v).ceil() as usize])
             .into_iter()
             .collect();
-        panel.wave.setStringValue(&ns_string(&wave));
+        let phase = if !self.ready {
+            "Connecting"
+        } else if self.user_speaking {
+            "Hearing you"
+        } else if self.playback.is_some() {
+            "Speaking"
+        } else if self.replying || self.jitter.is_some() {
+            "Thinking"
+        } else if self.grounding.is_some() || self.readback.is_some() {
+            "Working"
+        } else {
+            "Listening"
+        };
+        panel
+            .wave
+            .setStringValue(&ns_string(&format!("{phase}  {wave}")));
         Ok(())
     }
 
     fn reset_audio(&mut self) {
+        self.user_speaking = false;
         self.resampler = Resampler::at_rate(realtime::SAMPLE_RATE);
         self.pcm.clear();
         let _ = self.connecting_audio.take();
@@ -1111,7 +1144,17 @@ impl Run {
         if !self.ready {
             return;
         }
-        let Some(result) = self.screen.as_mut().and_then(|screen| screen.poll(now)) else {
+        let interval = realtime::screen_interval(
+            self.user_speaking
+                || self.replying
+                || self.grounding.is_some()
+                || self.readback.is_some(),
+        );
+        let Some(result) = self
+            .screen
+            .as_mut()
+            .and_then(|screen| screen.poll(now, interval))
+        else {
             return;
         };
         let frame = match result {

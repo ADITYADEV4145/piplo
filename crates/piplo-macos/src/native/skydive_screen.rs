@@ -34,7 +34,6 @@ use std::{
 
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const SIDE: f64 = 896.;
-const DELAY: Duration = Duration::from_secs(1);
 const TIMEOUT: Duration = Duration::from_secs(4);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -74,7 +73,7 @@ impl Screen {
         self.next = Instant::now();
     }
 
-    pub fn poll(&mut self, now: Instant) -> Option<CaptureResult> {
+    pub fn poll(&mut self, now: Instant, interval: Duration) -> Option<CaptureResult> {
         if !CGPreflightScreenCaptureAccess() {
             return Some(Err(
                 "Screen Recording permission changed. Share the display again.",
@@ -93,7 +92,7 @@ impl Screen {
         if now >= self.next && !BUSY.swap(true, Ordering::AcqRel) {
             let (sender, receiver) = mpsc::sync_channel(1);
             self.request = Some((now + TIMEOUT, receiver));
-            self.next = now + DELAY;
+            self.next = now + interval;
             request(Arc::new(Work {
                 id: cursor_display(),
                 requested: now,
