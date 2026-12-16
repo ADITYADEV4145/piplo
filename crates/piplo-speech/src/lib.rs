@@ -1,8 +1,10 @@
 //! Offline recognition and generation-scoped fixture voice controls.
 
+mod call;
 mod recognizer;
 mod segment;
 mod stop;
+pub use call::{Call, Reply};
 pub use recognizer::Moonshine;
 pub use segment::{Segment, Segmenter};
 pub use stop::StopDetector;
