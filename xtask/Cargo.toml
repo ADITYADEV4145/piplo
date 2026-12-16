@@ -16,7 +16,7 @@ piplo-policy = { path = "../crates/piplo-policy" }
 piplo-runtime = { path = "../crates/piplo-runtime" }
 piplo-speech = { path = "../crates/piplo-speech" }
 piplo-workflows = { path = "../crates/piplo-workflows" }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [lints]
 workspace = true

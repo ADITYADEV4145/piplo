@@ -1,0 +1,12 @@
+[advisories]
+# Inactive Burn Torch backend in Cargo.lock only. deny.toml rejects these crate
+# versions if they enter the all-feature, all-target workspace build graph.
+ignore = [
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    "RUSTSEC-2026-0403",
+]
