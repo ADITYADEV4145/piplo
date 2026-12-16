@@ -166,7 +166,12 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
             break;
         }
         match elements(&window, started + BUDGET, canceled) {
-            Some(elements) => {
+            Some(elements)
+                if self::bounds(&window) == Some(window_bounds)
+                    && attribute(&app, "AXFocusedWindow")
+                        .is_some_and(|focused| *focused == *AsRef::<CFType>::as_ref(&*window))
+                    && trusted(false) =>
+            {
                 revision += 1;
                 publish(Ok(Observation {
                     scope,
@@ -176,9 +181,18 @@ fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>
                     elements,
                 }));
             }
-            None => publish(Err(
-                "Accessibility tree was too large or too slow; try a simpler window",
-            )),
+            Some(_) => {
+                publish(Err(
+                    "Window changed during observation; refocus and try again",
+                ));
+                break;
+            }
+            None => {
+                publish(Err(
+                    "Accessibility tree was too large or too slow; try a simpler window",
+                ));
+                break;
+            }
         }
         next = Instant::now() + FALLBACK;
     }

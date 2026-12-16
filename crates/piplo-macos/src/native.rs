@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 
 mod ax;
+mod capture;
 mod fixture;
 mod guide;
 mod menu;
@@ -115,6 +116,19 @@ define_class!(
 
         #[unsafe(method(pollGuide:))]
         fn poll_guide(&self, _timer: &NSTimer) { self.update_guide(); }
+
+        #[unsafe(method(captureRegion:))]
+        fn capture_region(&self, _sender: Option<&AnyObject>) {
+            let mut state = self.ivars().borrow_mut();
+            let message = if let Some(guide) = state.guide.as_mut() {
+                guide.capture();
+                guide.capture_status.as_str()
+            } else {
+                "Start Guide and outline a match before capture"
+            };
+            let message = NSString::from_str(message);
+            state.menus.capture_status.setTitle(&message);
+        }
 
         #[unsafe(method(submit:))]
         fn submit(&self, _sender: Option<&AnyObject>) {
@@ -327,7 +341,12 @@ impl App {
             return;
         };
         let reply = guide.poll();
+        if reply.is_ok() {
+            guide.poll_capture();
+        }
+        let capture_status = NSString::from_str(&guide.capture_status);
         let diagnostics = guide.diagnostics();
+        state.menus.capture_status.setTitle(&capture_status);
         state
             .menus
             .guide_status
@@ -532,6 +551,9 @@ impl State {
         self.menus
             .guide_status
             .setTitle(&NSString::from_str("Guide idle"));
+        self.menus
+            .capture_status
+            .setTitle(&NSString::from_str("Capture idle · AX-only Guide"));
     }
 
     fn stop_frames(&mut self) {

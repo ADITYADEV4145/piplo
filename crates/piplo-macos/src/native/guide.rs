@@ -1,4 +1,5 @@
 use super::ax::{Reader, Selection};
+use super::capture::{Burst, Region};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use piplo_perception::{Guidance, Guide, MAX_LABEL_BYTES, Observation, Rect};
 use std::time::Duration;
@@ -12,6 +13,8 @@ pub(super) struct Session {
     matcher: Option<Guide>,
     latest: Option<Observation>,
     choices: Vec<(String, Rect)>,
+    capture: Option<Burst>,
+    pub(super) capture_status: String,
     pub(super) outline: Option<Rect>,
     pub(super) status: String,
 }
@@ -41,6 +44,8 @@ impl Session {
             matcher: None,
             latest: None,
             choices: Vec::new(),
+            capture: None,
+            capture_status: "Capture idle · AX-only Guide".into(),
             outline: None,
             status: "Guide · Type “Show me the December report”".into(),
         })
@@ -123,6 +128,49 @@ impl Session {
                 )
             },
         )
+    }
+
+    pub(super) fn capture(&mut self) {
+        if self.capture.is_some() {
+            return;
+        }
+        let Some(region) = self.region() else {
+            self.capture_status = "Guide must outline a fresh match before capture".into();
+            return;
+        };
+        match Burst::start(region) {
+            Ok(burst) => {
+                self.capture = Some(burst);
+                self.capture_status = "Capturing outlined region · selected window only".into();
+            }
+            Err(message) => self.capture_status = message.into(),
+        }
+    }
+
+    pub(super) fn poll_capture(&mut self) {
+        let region = self.region();
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        if region != Some(capture.region) {
+            self.capture = None;
+            self.capture_status = "Capture discarded: selected region changed".into();
+        } else if let Some(message) = capture.poll() {
+            self.capture = None;
+            self.capture_status = message;
+        }
+    }
+
+    fn region(&self) -> Option<Region> {
+        let snapshot = self
+            .latest
+            .as_ref()
+            .filter(|snapshot| snapshot.sampled.elapsed() <= MAX_AGE)?;
+        Some(Region {
+            scope: snapshot.scope,
+            window: snapshot.window_bounds,
+            area: self.outline?,
+        })
     }
 
     fn resolve(&mut self) {

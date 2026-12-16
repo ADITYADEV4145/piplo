@@ -26,6 +26,8 @@ pub(super) struct Menus {
     pub(super) worker_status: Retained<NSMenuItem>,
     pub(super) delay: Retained<NSMenuItem>,
     pub(super) guide_status: Retained<NSMenuItem>,
+    capture: Retained<NSMenuItem>,
+    pub(super) capture_status: Retained<NSMenuItem>,
 }
 
 impl Menus {
@@ -70,6 +72,10 @@ impl Menus {
         diagnostics.addItem(&worker_status);
         let guide_status = disabled("Guide idle", mtm);
         diagnostics.addItem(&guide_status);
+        let capture_status = disabled("Capture idle · AX-only Guide", mtm);
+        diagnostics.addItem(&capture_status);
+        let capture = menu_item("Inspect outlined region (Screen Recording)", mtm);
+        diagnostics.addItem(&capture);
         let delay = menu_item("Run 10-second delayed planner", mtm);
         diagnostics.addItem(&delay);
         let diagnostics_item = menu_item("Diagnostics", mtm);
@@ -92,6 +98,8 @@ impl Menus {
             metrics,
             worker_status,
             guide_status,
+            capture,
+            capture_status,
         }
     }
 
@@ -101,6 +109,7 @@ impl Menus {
             for (item, action) in [
                 (&self.ask, sel!(ask:)),
                 (&self.guide, sel!(guide:)),
+                (&self.capture, sel!(captureRegion:)),
                 (&self.stop, sel!(stop:)),
                 (&self.delay, sel!(delay:)),
                 (&self.quit, sel!(quit:)),
