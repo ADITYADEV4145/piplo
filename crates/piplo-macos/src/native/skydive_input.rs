@@ -6,8 +6,7 @@ use crate::skydive_policy::{DisplayBounds, input_requires_confirmation};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGScrollEventUnit,
+    CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton, CGScrollEventUnit,
 };
 use piplo_providers::realtime::{Input, Pointer};
 
@@ -15,13 +14,22 @@ type Position = (f64, f64);
 type Frame = (u32, DisplayBounds, u64);
 type Events = Vec<CFRetained<CGEvent>>;
 
+enum AccessibilityAction {
+    Press,
+    Type(String),
+}
+
 pub(super) struct Prepared {
     frame: Option<Frame>,
     at: Option<Position>,
     endpoint: Option<(Position, InputTarget)>,
     target: InputTarget,
     keyboard: bool,
+    paired: bool,
     events: Events,
+    accessibility: Option<AccessibilityAction>,
+    pub cue: String,
+    pub marker_only: bool,
     pub review: bool,
     pub description: String,
     pub marker: Option<(Position, bool)>,
@@ -54,6 +62,15 @@ impl Prepared {
         user: &str,
         pixels: Option<(u32, u32)>,
     ) -> Result<Self, &'static str> {
+        let (cue, marker_only, paired) = match &input {
+            Input::Pointer(Pointer::DoubleClick, ..) => ("Double-clicking", false, true),
+            Input::Pointer(Pointer::Click | Pointer::RightClick, ..) => ("Clicking", false, false),
+            Input::Pointer(Pointer::Move, ..) => ("Pointing", true, false),
+            Input::Text(_) => ("Typing", false, true),
+            Input::Key(_) => ("Pressing key", false, true),
+            Input::Scroll { .. } => ("Scrolling", false, false),
+            Input::Drag { .. } => ("Dragging", false, false),
+        };
         let frame = if matches!(&input, Input::Text(_) | Input::Key(_)) {
             None
         } else {
@@ -74,6 +91,7 @@ impl Prepared {
         let mut keyboard = false;
         let mut submitting_key = false;
         let mut marker = None;
+        let mut accessibility = None;
         let (at, description) = match input {
             Input::Pointer(kind, x, y) => {
                 let at = map((x, y))?;
@@ -91,6 +109,9 @@ impl Prepared {
                     )
                 };
                 let click = kind != Pointer::Move;
+                if kind == Pointer::Click {
+                    accessibility = Some(AccessibilityAction::Press);
+                }
                 if click {
                     for state in 1..=if kind == Pointer::DoubleClick { 2 } else { 1 } {
                         for event_type in [down, up] {
@@ -103,8 +124,6 @@ impl Prepared {
                             events.push(event);
                         }
                     }
-                } else {
-                    events.push(mouse(CGEventType::MouseMoved, at, button)?);
                 }
                 marker = Some((at, click));
                 (Some(at), format!("{kind:?} at ({x}, {y})"))
@@ -159,7 +178,9 @@ impl Prepared {
                         events.push(event);
                     }
                 }
-                (None, format!("Type {text:?}"))
+                let description = format!("Type {text:?}");
+                accessibility = Some(AccessibilityAction::Type(text));
+                (None, description)
             }
             Input::Key(combo) => {
                 keyboard = true;
@@ -176,6 +197,15 @@ impl Prepared {
         };
         let target =
             ax::input_target(at).ok_or("The Accessibility target could not be identified.")?;
+        if endpoint
+            .as_ref()
+            .is_some_and(|(_, end)| end.pid != target.pid)
+        {
+            return Err("Dragging between applications is not supported.");
+        }
+        if keyboard {
+            marker = target.center().map(|at| (at, false));
+        }
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid)
             .and_then(|app| app.bundleIdentifier())
             .map(|id| id.to_string())
@@ -216,13 +246,21 @@ impl Prepared {
             "{description} in {app}: {}",
             label.chars().take(100).collect::<String>()
         );
+        let cue = format!(
+            "Piplo · {cue} {}",
+            label.chars().take(32).collect::<String>()
+        );
         Ok(Self {
             frame,
             at,
             endpoint,
             target,
             keyboard,
+            paired,
             events,
+            accessibility,
+            cue,
+            marker_only,
             review,
             description,
             marker,
@@ -252,16 +290,19 @@ impl Prepared {
         {
             return Err("The turn, focus, or target changed. No input sent.");
         }
-        for (index, event) in self.events.iter().enumerate() {
-            if self.keyboard {
-                // Keep a matching key-up after cancellation; never begin another key press.
-                if index % 2 == 0 && !fresh() {
-                    return Err("Interrupted; remaining keys were not sent.");
-                }
-                CGEvent::post_to_pid(target.pid, Some(event));
-            } else {
-                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+        match self.accessibility {
+            Some(AccessibilityAction::Press) if target.press()? => return Ok(()),
+            Some(AccessibilityAction::Type(text)) if target.replace_selection(&text, &fresh)? => {
+                return Ok(());
             }
+            _ => {}
+        }
+        for (index, event) in self.events.iter().enumerate() {
+            // Keep a matching release after cancellation; never begin another key or mouse gesture.
+            if (index == 0 || self.paired && index % 2 == 0) && !fresh() {
+                return Err("Interrupted; remaining events were not sent.");
+            }
+            CGEvent::post_to_pid(target.pid, Some(event));
         }
         Ok(())
     }

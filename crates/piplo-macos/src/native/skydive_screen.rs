@@ -309,6 +309,10 @@ pub(super) struct Point {
     window: Retained<NSWindow>,
     pub until: Instant,
     motion: Option<(Instant, NSRect, NSRect)>,
+    ripple: Option<Retained<NSView>>,
+    anchor: (f64, f64),
+    main_height: f64,
+    started: Instant,
 }
 
 impl Point {
@@ -316,7 +320,7 @@ impl Point {
         mtm: MainThreadMarker,
         (x, y): (f64, f64),
         label: &str,
-        animate: bool,
+        from: Option<(f64, f64)>,
         ring: bool,
         now: Instant,
     ) -> Option<Self> {
@@ -361,14 +365,21 @@ impl Point {
         let root = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., width, 48.));
         let anchor = (x - left).clamp(8., width - 8.);
         let center = (y - bottom).clamp(8., 40.);
-        let marker =
-            NSView::initWithFrame(NSView::alloc(mtm), rect(anchor - 8., center - 8., 16., 16.));
-        marker.setWantsLayer(true);
-        if let Some(layer) = marker.layer() {
-            layer.setBorderWidth(if ring { 3. } else { 1. });
-            layer.setCornerRadius(8.);
-            layer.setBorderColor(Some(&NSColor::systemYellowColor().CGColor()));
-        }
+        let marker = NSTextField::labelWithString(&NSString::from_str("◆"), mtm);
+        marker.setFrame(rect(anchor - 7., center - 8., 18., 17.));
+        marker.setTextColor(Some(&NSColor::systemTealColor()));
+        let pulse = ring.then(|| {
+            let pulse =
+                NSView::initWithFrame(NSView::alloc(mtm), rect(anchor - 8., center - 8., 16., 16.));
+            pulse.setWantsLayer(true);
+            if let Some(layer) = pulse.layer() {
+                layer.setBorderWidth(2.);
+                layer.setBorderColor(Some(&NSColor::systemTealColor().CGColor()));
+            }
+            pulse.setAlphaValue(0.);
+            root.addSubview(&pulse);
+            pulse
+        });
         root.addSubview(&marker);
         let tip = NSTextField::labelWithString(&NSString::from_str(label), mtm);
         tip.setFrame(rect(
@@ -382,26 +393,41 @@ impl Point {
         tip.setTextColor(Some(&NSColor::whiteColor()));
         root.addSubview(&tip);
         window.setContentView(Some(&root));
-        let motion = if animate {
-            let pointer = objc2_app_kit::NSEvent::mouseLocation();
-            let from = rect(pointer.x - anchor, pointer.y - center, width, 48.);
+        let motion = from.map(|(start_x, start_y)| {
+            let from = rect(
+                start_x - anchor,
+                main.size.height - start_y - center,
+                width,
+                48.,
+            );
             let to = rect(left, bottom, width, 48.);
             window.setFrame_display(from, true);
-            Some((now, from, to))
-        } else {
-            None
-        };
+            (now, from, to)
+        });
         window.orderFrontRegardless();
         Some(Self {
             window,
             until: now + Duration::from_secs(4),
             motion,
+            ripple: pulse,
+            anchor: (anchor, center),
+            main_height: main.size.height,
+            started: now,
         })
     }
 
+    pub fn position(&self) -> (f64, f64) {
+        let frame = self.window.frame();
+        (
+            frame.origin.x + self.anchor.0,
+            self.main_height - (frame.origin.y + self.anchor.1),
+        )
+    }
+
     pub fn tick(&mut self, now: Instant) {
+        const GLIDE: f64 = 0.19;
         if let Some((start, from, to)) = self.motion {
-            let portion = (now.duration_since(start).as_secs_f64() / 0.15).min(1.);
+            let portion = (now.duration_since(start).as_secs_f64() / GLIDE).min(1.);
             let t = 1. - (1. - portion).powi(3);
             let mix = |a, b| a + (b - a) * t;
             self.window.setFrame_display(
@@ -415,6 +441,25 @@ impl Point {
             );
             if portion >= 1. {
                 self.motion = None;
+            }
+        }
+        if let Some(ripple) = &self.ripple {
+            let progress = (now.duration_since(self.started).as_secs_f64() - GLIDE) / 0.32;
+            if (0. ..1.).contains(&progress) {
+                let radius = 7. + 14. * progress;
+                ripple.setFrame(rect(
+                    self.anchor.0 - radius,
+                    self.anchor.1 - radius,
+                    radius * 2.,
+                    radius * 2.,
+                ));
+                if let Some(layer) = ripple.layer() {
+                    layer.setCornerRadius(radius);
+                }
+                ripple.setAlphaValue(1. - progress);
+            } else if progress >= 1. {
+                ripple.setAlphaValue(0.);
+                self.ripple = None;
             }
         }
     }

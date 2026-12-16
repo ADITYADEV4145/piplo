@@ -520,7 +520,7 @@ impl Run {
             return Ok(());
         }
         if let Some(point) = &mut self.point {
-            if now >= point.until {
+            if now >= point.until && self.grounding.is_none() && self.readback.is_none() {
                 self.point = None;
             } else {
                 point.tick(now);
@@ -1064,7 +1064,7 @@ impl Run {
                 let Some(mtm) = MainThreadMarker::new() else {
                     return "Overlay unavailable.";
                 };
-                self.point = Point::show(mtm, location, &label, false, false, now);
+                self.point = Point::show(mtm, location, &label, None, false, now);
                 return if self.point.is_some() {
                     "Displayed pointing annotation. No click."
                 } else {
@@ -1138,13 +1138,26 @@ impl Run {
                     .as_ref()
                     .filter(|frame| now.duration_since(frame.observed) < Duration::from_secs(3))
                     .map(Seen::geometry);
-                let visual = marker.and_then(|(at, click)| {
-                    Point::show(MainThreadMarker::new()?, at, "Piplo", true, click, now)
-                });
+                let marker_only = input.marker_only;
+                let cue = input.cue.clone();
                 match input.dispatch(fresh, current) {
                     Ok(()) => {
-                        self.point = visual;
-                        INPUT_SENT
+                        let previous = self.point.as_ref().map(Point::position);
+                        self.point = marker.and_then(|(at, click)| {
+                            Point::show(
+                                MainThreadMarker::new()?,
+                                at,
+                                &cue,
+                                Some(previous.unwrap_or((at.0 - 24., at.1))),
+                                click,
+                                now,
+                            )
+                        });
+                        if marker_only {
+                            "Moved Piplo’s marker only. No mouse input sent."
+                        } else {
+                            INPUT_SENT
+                        }
                     }
                     Err(error) => error,
                 }

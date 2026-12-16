@@ -464,6 +464,58 @@ pub(super) struct InputTarget {
     pub secure: bool,
 }
 
+impl InputTarget {
+    pub(super) fn center(&self) -> Option<(f64, f64)> {
+        let rect = bounds(&self.element)?;
+        Some((rect.x + rect.width / 2., rect.y + rect.height / 2.))
+    }
+
+    pub(super) fn press(&self) -> Result<bool, &'static str> {
+        // SAFETY: The caller has just revalidated the exact element and turn.
+        match unsafe { self.element.perform_action(&CFString::from_str("AXPress")) } {
+            AXError::Success => Ok(true),
+            AXError::ActionUnsupported | AXError::NotImplemented => Ok(false),
+            _ => Err("Accessibility press failed; not retrying with a mouse event."),
+        }
+    }
+
+    pub(super) fn replace_selection(
+        &self,
+        text: &str,
+        fresh: impl FnOnce() -> bool,
+    ) -> Result<bool, &'static str> {
+        if self.secure || !matches!(self.role.as_str(), "AXTextField" | "AXTextArea") {
+            return Ok(false);
+        }
+        let attribute = CFString::from_str("AXSelectedText");
+        let mut writable = 0;
+        // SAFETY: The output is a writable Boolean with the ABI expected by AX.
+        match unsafe {
+            self.element
+                .is_attribute_settable(&attribute, NonNull::from(&mut writable))
+        } {
+            AXError::Success if writable != 0 => {}
+            AXError::Success | AXError::AttributeUnsupported | AXError::NotImplemented => {
+                return Ok(false);
+            }
+            _ => return Err("Could not check the target's text selection. No text inserted."),
+        }
+        if !fresh() {
+            return Err("Interrupted. No text inserted.");
+        }
+        // SAFETY: Replace only the selection of the permission-checked, revalidated target.
+        if unsafe {
+            self.element
+                .set_attribute_value(&attribute, &CFString::from_str(text))
+        } == AXError::Success
+        {
+            Ok(true)
+        } else {
+            Err("Accessibility insertion failed; not retrying with keystrokes.")
+        }
+    }
+}
+
 pub(super) fn input_target(point: Option<(f64, f64)>) -> Option<InputTarget> {
     // SAFETY: The system-wide element is retained for the observation and uses a bounded IPC timeout.
     let system = unsafe { AXUIElement::new_system_wide() };
