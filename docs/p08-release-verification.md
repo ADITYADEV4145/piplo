@@ -10,9 +10,11 @@
 | Open-ended and provider tasks | PENDING | Not part of the deterministic denominator. Typed fixture replay only; [P06 comparisons](p06-cloud-verification.md) are simulated, not live quality, latency or cost. No credentials used or live spend. |
 | Reliability and control on Mac | PENDING | Run the [native checklists](status.md) and a 60-minute soak. Check every native effect boundary, sleep/wake, monitor changes, low disk, memory pressure, model crash, permission revocation and offline restart. Require zero unauthorized or duplicate effects, offline egress or effects admitted after cancellation. |
 | Native compile, tests and link | PENDING | [P07 macOS CI](https://github.com/ADITYADEV4145/piplo/actions/runs/49781006338) passed at `22d2c32`; it predates the P08 changes. |
-| Bundle generation and archive integrity | PENDING | The macOS CI recipe packages and inspects the archive; the P08 job has not run. On Linux the command rejects packaging. See exact local reproduction below. |
-| Clean install, first run, upgrade, migration, model removal and uninstall | PENDING | Follow the clean-account checklist below. |
-| Supply chain and signing | PENDING | Run `cargo audit` and review `cargo metadata --locked --format-version 1` against dependency licenses and required notices. This host has no `cargo-audit`, and offline metadata resolution lacked `jni v0.22.5`. No advisory or redistribution clearance claimed; see model manifests and weight sources before bundling anything. Developer ID signing and notarization need authorized credentials. No updater. |
+| Bundle generation and archive integrity | PENDING | Check the P08 `macos-15` job’s **Build and inspect the unsigned macOS bundle** step for a passing checksum, extraction, plist, executable, fixture and notice check. See exact local reproduction below. |
+| Headless bundle lifecycle | PENDING | Check the P08 `macos-15` job’s **Run headless bundle lifecycle smoke test** step. The test installs into a disposable directory, launches the bundled executable without UI, replaces the app with the same build, opens a synthetic older spend schema, checks a preserved Teach workflow, removes a synthetic model, and verifies uninstall preserves data. |
+| Interactive clean install and cross-release migration | PENDING | Follow the clean-account checklist below. Headless same-build replacement does not verify LaunchServices, TCC, Finder, UI first run or upgrade between separately versioned releases. |
+| Dependency advisory, license and ban checks | PASS | `cargo deny --all-features --locked check` and `cargo audit`. Updated `serde_json` and `rtrb`. Lockfile-only Torch dependencies have narrow documented audit exceptions and are banned from the supported build graph. Remaining audit warnings are reported, not treated as release clearance. See [third-party notices](../THIRD-PARTY-NOTICES.md). |
+| Signing, notarization and redistribution clearance | PENDING | Developer ID signing and notarization need authorized credentials. Review upstream notices and redistribution requirements before distribution. No updater. |
 | Owner distribution license | FAIL | No owner-selected distribution license; public release is blocked. |
 
 ## Build and inspect on Apple Silicon
@@ -25,6 +27,10 @@ cd "$HOME/Piplo-local-rc"
 shasum -a 256 -c SHA256SUMS
 ditto -x -k Piplo-unsigned-arm64.zip extracted
 plutil -lint extracted/Piplo.app/Contents/Info.plist
+./extracted/Piplo.app/Contents/MacOS/piplo-desktop --verify-bundle
+cd -
+cargo run --release --locked -p xtask -- bundle-test \
+  "$HOME/Piplo-local-rc/extracted/Piplo.app" "$HOME/Piplo-lifecycle-test"
 ```
 
 Choose a new destination each time. Outputs are `Piplo.app`, `Piplo-unsigned-arm64.zip`, `SHA256SUMS` and `build.txt` (version, commit, dirty status and signing state). The packager uses Apple's `lipo`, `plutil`, `ditto` and the system `shasum`. The bundle includes synthetic report files, not weights, models, secrets or a CLI installer. Drafts that link to reports inside the app need that bundle to stay in place.

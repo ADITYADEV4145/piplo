@@ -6,7 +6,7 @@
 2. **Environment:** [Raw results and methods](benchmarks.md) identify the Linux replay host. Native timings, thermal state, memory and device evidence remain pending. Provider transport results are separate from both sets.
 3. **Profiling:** Source review and prior model load probes only. Linux performance counters were unavailable; profiling native copies, AX waits and remote context remains open.
 4. **Reliability:** 1,000/1,000 reducer interruptions passed, with zero late fixture dispatches. Offline suite tracing was clean. Native effect-boundary, OS fault and 60-minute soak tests remain pending.
-5. **Packaging:** The Rust packager targets macOS 14+ arm64, adds bundled report resources and emits an unsigned local archive, checksum and version metadata. Mac install, upgrade, migration, uninstall, dependency clearance and signing remain open.
+5. **Packaging:** The Rust packager targets macOS 14+ arm64, includes synthetic reports and [third-party notices](../THIRD-PARTY-NOTICES.md), and emits an unsigned archive, checksum and version metadata. CI is wired to inspect the archive and run a headless lifecycle smoke test. Dependency checks passed locally; signing, redistribution clearance and interactive install and upgrade remain open.
 6. **Release:** [Release matrix](p08-release-verification.md) separates portable success, local Mac qualification and blocked public distribution. The owner has yet to select a license. Next: run the matrix on a clean Apple Silicon Mac before considering a release.
 
 ## P07 — Editable local workflows and verified report demo
