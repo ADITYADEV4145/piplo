@@ -13,6 +13,7 @@ piplo-perception = { path = "../../crates/piplo-perception" }
 piplo-planner = { path = "../../crates/piplo-planner" }
 piplo-providers = { path = "../../crates/piplo-providers" }
 piplo-runtime = { path = "../../crates/piplo-runtime" }
+piplo-workflows = { path = "../../crates/piplo-workflows" }
 serde_json = "=1.0.151"
 
 [lints]

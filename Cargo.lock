@@ -5161,6 +5161,7 @@ dependencies = [
  "piplo-planner",
  "piplo-providers",
  "piplo-runtime",
+ "piplo-workflows",
  "serde_json",
  "sysinfo",
 ]

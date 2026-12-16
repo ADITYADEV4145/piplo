@@ -2,6 +2,7 @@ mod cloud;
 mod cloud_eval;
 mod demo;
 mod offline;
+mod workflows;
 
 use piplo_fixtures::{benchmark, replay};
 use std::env;
@@ -9,8 +10,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "Usage: piplo-cli <demo | offline | profiles | cloud-eval | replay <fixture.jsonl> | bench>";
+const USAGE: &str = "Usage: piplo-cli <demo | offline | profiles | cloud-eval | report-demo | teach | replay <fixture.jsonl> | bench>";
 
 fn main() -> ExitCode {
     match run() {
@@ -29,6 +29,8 @@ fn run() -> io::Result<()> {
         [command] if command == "demo" => demo::run(io::stdin().lock(), &mut output),
         [command] if command == "offline" => offline::run(io::stdin().lock(), &mut output),
         [command] if command == "profiles" => cloud::run(&mut output),
+        [command] if command == "report-demo" => workflows::demo(io::stdin().lock(), &mut output),
+        [command, arguments @ ..] if command == "teach" => workflows::teach(arguments, &mut output),
         [command] if command == "cloud-eval" => cloud_eval::run(&mut output),
         #[cfg(feature = "local-model")]
         [command, flag, root] if command == "cloud-eval" && flag == "--local-model" => {
