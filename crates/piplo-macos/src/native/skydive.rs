@@ -366,6 +366,7 @@ enum Grounding {
         target: String,
         fingerprint: u64,
         job: grounding::Job,
+        started: Instant,
         _budget: Reservation,
     },
     AfterClick {
@@ -639,6 +640,15 @@ impl Run {
                     }
                     if !self.socket.at_turn(self.turn) {
                         return Ok(());
+                    }
+                    if let Some(intent) = desktop_intent::skydive_fast_path(&text) {
+                        self.handled = true;
+                        self.request_queued = false;
+                        let status = self.propose_desktop(panel, now, intent, sensitive(&text));
+                        if let Some((id, _)) = self.waiting_tool.take() {
+                            self.socket.send(&realtime::tool_result(&id, status));
+                        }
+                        continue;
                     }
                     if text.trim().is_empty() {
                         self.request_queued = false;
@@ -1073,10 +1083,21 @@ impl Run {
             }
             None => return "Rejected: tool or arguments are not allowed.",
         };
+        let request_sensitive = sensitive(utterance);
+        self.propose_desktop(panel, now, intent, request_sensitive)
+    }
+
+    fn propose_desktop(
+        &mut self,
+        panel: &ViewState,
+        now: Instant,
+        intent: Intent,
+        request_sensitive: bool,
+    ) -> &'static str {
         match desktop_call::resolve(intent) {
             Ok(Resolved::Preview { action, label }) => {
                 let effect = Effect::Desktop(action);
-                if sensitive(utterance) || sensitive(&label) {
+                if request_sensitive || sensitive(&label) {
                     self.confirm(panel, now, effect, &format!("{label} Say Yes to confirm."))
                 } else {
                     self.dispatch(panel, now, effect)
@@ -1224,6 +1245,7 @@ impl Run {
                 target,
                 fingerprint,
                 job,
+                started,
                 _budget,
             } => {
                 let Some(frame) = self.last_frame.as_ref().filter(|frame| {
@@ -1235,12 +1257,20 @@ impl Run {
                     ));
                     return;
                 };
-                match job.poll() {
+                let result = job.poll();
+                if result.is_some() {
+                    eprintln!(
+                        "Skydive: grounding request -> step {} ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                match result {
                     None => {
                         self.grounding = Some(Grounding::Running {
                             target,
                             fingerprint,
                             job,
+                            started,
                             _budget,
                         })
                     }
@@ -1332,6 +1362,7 @@ impl Run {
                     target,
                     fingerprint: frame.fingerprint,
                     job,
+                    started: Instant::now(),
                     _budget: budget,
                 });
             }

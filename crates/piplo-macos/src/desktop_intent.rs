@@ -114,6 +114,16 @@ pub(crate) fn parse(text: &str) -> Option<Intent> {
     None
 }
 
+pub(crate) fn skydive_fast_path(text: &str) -> Option<Intent> {
+    if text.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("then")
+    }) {
+        return None;
+    }
+    parse(text).filter(|intent| matches!(intent, Intent::OpenApp(_) | Intent::Browse(_)))
+}
+
 fn app_key(name: &str) -> String {
     let lower = name.to_lowercase();
     lower
@@ -157,6 +167,25 @@ pub(crate) fn resolve_app<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skydive_shortcuts_only_handle_standalone_open_requests() {
+        assert_eq!(
+            skydive_fast_path("Open Safari."),
+            Some(Intent::OpenApp("Safari".into()))
+        );
+        assert!(matches!(
+            skydive_fast_path("Open example dot com."),
+            Some(Intent::Browse(_))
+        ));
+        assert_eq!(skydive_fast_path("Open example.com and sign in"), None);
+        assert_eq!(
+            skydive_fast_path("Open Safari, then close the window"),
+            None
+        );
+        assert_eq!(skydive_fast_path("Open http://example.com"), None);
+        assert_eq!(skydive_fast_path("Quit Safari"), None);
+    }
 
     #[test]
     fn desktop_commands_parse_without_treating_raw_text_as_an_action() {
