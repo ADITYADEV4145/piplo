@@ -1,3 +1,4 @@
+mod lifecycle;
 mod notices;
 mod package;
 mod suite;
@@ -10,8 +11,11 @@ fn run() -> io::Result<()> {
         [command] if command == "bench" => suite::run(io::stdout().lock()),
         [command] if command == "notices" => notices::generate(),
         [command, out] if command == "package" => package::run(std::path::Path::new(out)),
+        [command, bundle, root] if command == "bundle-test" => {
+            lifecycle::run(std::path::Path::new(bundle), std::path::Path::new(root))
+        }
         _ => Err(io::Error::other(
-            "usage: cargo run -p xtask -- bench | notices | package NEW_OUTPUT_DIRECTORY",
+            "usage: cargo run -p xtask -- bench | notices | package NEW_OUTPUT_DIRECTORY | bundle-test SOURCE_APP NEW_TEST_DIRECTORY",
         )),
     }
 }

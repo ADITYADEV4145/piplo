@@ -2,6 +2,20 @@
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args();
     match args.nth(1).as_deref() {
+        Some("--verify-bundle") if args.next().is_none() => {
+            match piplo_workflows::bundled_reports()
+                .and_then(|scope| scope.compare(&["r-oct.txt", "r-nov.txt", "r-dec.txt"]))
+            {
+                Ok(_) => {
+                    println!("Bundled synthetic reports readable.");
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Bundle verification failed: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
         Some("--report-demo") => match (args.next(), args.next()) {
             (Some(output), None) => {

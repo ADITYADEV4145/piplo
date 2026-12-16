@@ -29,7 +29,7 @@ fn plist(version: &str) -> String {
     )
 }
 
-fn checked(command: &mut Command) -> io::Result<Output> {
+pub(crate) fn checked(command: &mut Command) -> io::Result<Output> {
     let output = command.output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(

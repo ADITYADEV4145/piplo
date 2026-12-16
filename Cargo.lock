@@ -5175,6 +5175,7 @@ name = "piplo-desktop"
 version = "0.1.0"
 dependencies = [
  "piplo-macos",
+ "piplo-workflows",
 ]
 
 [[package]]
@@ -8502,6 +8503,7 @@ dependencies = [
  "piplo-perception",
  "piplo-planner",
  "piplo-policy",
+ "piplo-providers",
  "piplo-runtime",
  "piplo-speech",
  "piplo-workflows",

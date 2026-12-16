@@ -13,6 +13,7 @@ piplo-models = { path = "../crates/piplo-models" }
 piplo-perception = { path = "../crates/piplo-perception" }
 piplo-planner = { path = "../crates/piplo-planner" }
 piplo-policy = { path = "../crates/piplo-policy" }
+piplo-providers = { path = "../crates/piplo-providers" }
 piplo-runtime = { path = "../crates/piplo-runtime" }
 piplo-speech = { path = "../crates/piplo-speech" }
 piplo-workflows = { path = "../crates/piplo-workflows" }
