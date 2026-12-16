@@ -2,7 +2,7 @@ use super::{
     ax,
     desktop_call::{self, Action, Dispatched, Pending, Resolved},
     skydive_input::{Frame as InputFrame, Prepared},
-    skydive_screen::{Point, Screen},
+    skydive_screen::{Frame as ScreenFrame, Point, Screen},
     voice_io::VoiceIo,
 };
 use crate::desktop_intent::{self, Intent};
@@ -400,10 +400,14 @@ struct ActionBatch {
 
 struct PendingStep {
     job: grounding::Job,
+    capture: Option<CapturedInput>,
+    _budget: Reservation,
+}
+
+struct CapturedInput {
     frame: InputFrame,
     dimensions: (u32, u32),
     focus: Option<ax::InputTarget>,
-    _budget: Reservation,
 }
 
 enum TaskUpdate {
@@ -463,6 +467,9 @@ impl DesktopTask {
                     let mut actions: VecDeque<_> = actions.into_iter().flatten().collect();
                     self.continuation = Some(next);
                     if let Some(action) = actions.pop_front() {
+                        let capture = pending
+                            .capture
+                            .ok_or("No screenshot for the requested input.")?;
                         let count = 1 + actions.len();
                         if self.actions + count > grounding::MAX_STEPS {
                             return Err(
@@ -474,15 +481,15 @@ impl DesktopTask {
                         if !actions.is_empty() {
                             self.batch = Some(ActionBatch {
                                 actions,
-                                frame: pending.frame,
-                                dimensions: pending.dimensions,
+                                frame: capture.frame,
+                                dimensions: capture.dimensions,
                             });
                         }
                         return self.prepare_action(
                             action,
-                            pending.frame,
-                            pending.dimensions,
-                            pending.focus,
+                            capture.frame,
+                            capture.dimensions,
+                            capture.focus,
                         );
                     }
                     let now = Instant::now();
@@ -512,6 +519,10 @@ impl DesktopTask {
         if self.batch.is_none() && self.requests > grounding::MAX_STEPS {
             return Err("Task reached the request limit without verifying completion.");
         }
+        if self.requests == 0 {
+            self.request(ledger, cap, None)?;
+            return Ok(None);
+        }
         let Some(frame) = self.screen.poll(now, Duration::ZERO) else {
             return Ok(None);
         };
@@ -530,6 +541,39 @@ impl DesktopTask {
             }
             return self.prepare_action(action, input_frame, frame.dimensions, focus);
         }
+        self.request(ledger, cap, Some((frame, focus)))?;
+        Ok(None)
+    }
+
+    fn request(
+        &mut self,
+        ledger: &Ledger,
+        cap: u64,
+        frame: Option<(ScreenFrame, Option<ax::InputTarget>)>,
+    ) -> Result<(), &'static str> {
+        let (previous, capture) = if let Some((frame, focus)) = frame {
+            let continuation = self
+                .continuation
+                .take()
+                .ok_or("The screenshot has no matching tool call.")?;
+            let capture = CapturedInput {
+                frame: (frame.display, frame.bounds, frame.fingerprint),
+                dimensions: frame.dimensions,
+                focus,
+            };
+            (
+                Some((
+                    continuation,
+                    grounding::Screenshot {
+                        jpeg: frame.jpeg,
+                        dimensions: frame.dimensions,
+                    },
+                )),
+                Some(capture),
+            )
+        } else {
+            (None, None)
+        };
         let capture_elapsed = self.step_started.elapsed();
         let mut budget = cloud_hold(ledger, GROUND_HOLD, cap)?;
         eprintln!(
@@ -544,21 +588,17 @@ impl DesktopTask {
             self.credential.clone(),
             &self.instruction,
             &self.utterance,
-            frame.jpeg,
-            frame.dimensions,
-            self.continuation.take(),
+            previous,
         )
         .map_err(|_| "Could not start the computer-use request.")?;
         budget.mark_sent();
         self.requests += 1;
         self.pending = Some(PendingStep {
             job,
-            frame: input_frame,
-            dimensions: frame.dimensions,
-            focus,
+            capture,
             _budget: budget,
         });
-        Ok(None)
+        Ok(())
     }
 
     fn prepare_action(
