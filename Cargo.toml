@@ -1,8 +1,10 @@
 [workspace]
 members = [
     "apps/piplo-cli",
+    "apps/piplo-desktop",
     "crates/piplo-core",
     "crates/piplo-fixtures",
+    "crates/piplo-macos",
     "crates/piplo-runtime",
 ]
 resolver = "3"
