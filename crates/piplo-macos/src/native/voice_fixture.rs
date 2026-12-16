@@ -29,7 +29,7 @@ use piplo_speech::{
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,9 @@ struct CaptureState {
     error: Mutex<Option<String>>,
     partial: Mutex<Option<(u64, String)>>,
     committed: Mutex<Option<(u64, Instant, String)>>,
+    diagnostic: bool,
+    rms: AtomicU32,
+    samples: AtomicU64,
 }
 
 fn decode(path: PathBuf) -> (Decoder, mpsc::Receiver<Result<(), String>>) {
@@ -181,8 +184,12 @@ fn capture_inner(
     let mut waveform = Waveform::default();
     let detector = StopDetector::default();
     let mut gated = false;
+    let mut meter = (0.0, 0_u32);
     let mut publish = |message: Segment<'_>| match message {
         Segment::Onset => {
+            if shared.diagnostic {
+                println!("VAD: onset");
+            }
             gated = !voice_processed && shared.speaking.load(Ordering::Acquire);
             if !gated {
                 shared.onset.fetch_add(1, Ordering::AcqRel);
@@ -202,10 +209,22 @@ fn capture_inner(
                 Segment::Candidate { .. } => DecodePhase::Candidate,
                 _ => DecodePhase::Partial,
             };
+            if shared.diagnostic && phase != DecodePhase::Partial {
+                let kind = if phase == DecodePhase::End {
+                    "end"
+                } else {
+                    "candidate"
+                };
+                println!("VAD: {kind} ({} ms)", audio.len() / 16);
+            }
             if phase != DecodePhase::Partial && detector.detects(audio) {
-                *shared.lexical_stop.lock().expect("stop event") = Some(last_voice);
-                shared.signal.store(STOP, Ordering::Release);
-                return;
+                if shared.diagnostic {
+                    println!("VAD: lexical Stop");
+                } else {
+                    *shared.lexical_stop.lock().expect("stop event") = Some(last_voice);
+                    shared.signal.store(STOP, Ordering::Release);
+                    return;
+                }
             }
             if gated || (!voice_processed && shared.speaking.load(Ordering::Acquire)) {
                 return;
@@ -247,6 +266,17 @@ fn capture_inner(
             };
             if !resampler.push(frame, |pcm, at| {
                 waveform.push(pcm);
+                meter.0 += pcm * pcm;
+                meter.1 += 1;
+                if meter.1 == 1600 {
+                    shared
+                        .rms
+                        .store(f32::sqrt(meter.0 / 1600.).to_bits(), Ordering::Release);
+                    shared
+                        .samples
+                        .fetch_add(u64::from(meter.1), Ordering::Release);
+                    meter = (0., 0);
+                }
                 let accepted = shared.accepted.load(Ordering::Acquire);
                 if accepted != observed_accept {
                     observed_accept = accepted;
@@ -266,6 +296,7 @@ fn capture_inner(
     let mut last_activity = started;
     let mut onset = 0;
     let mut check = started;
+    let mut last_input = (0, started);
     while shared.signal.load(Ordering::Acquire) == LIVE {
         process(capture.drain())?;
         let now = Instant::now();
@@ -277,6 +308,12 @@ fn capture_inner(
         if now.duration_since(check) >= Duration::from_millis(200) {
             if matches!(&capture, Mic::Plain(capture) if capture.device_changed()) {
                 return Err("Microphone disconnected or format changed; start again".into());
+            }
+            let samples = shared.samples.load(Ordering::Acquire);
+            if samples != last_input.0 {
+                last_input = (samples, now);
+            } else if now.duration_since(last_input.1) >= Duration::from_secs(3) {
+                return Err("No microphone samples. Check System Settings → Sound → Input and microphone permission, then retry.".into());
             }
             check = now;
         }
@@ -335,6 +372,13 @@ struct State {
 impl State {
     fn message(&self, message: &str) {
         self.status.setStringValue(&ns(message));
+    }
+
+    fn error(&self, message: &str) {
+        self.message(message);
+        if self.call_idle.is_some() {
+            log_error(message);
+        }
     }
 
     fn speak(&mut self, text: &str) {
@@ -439,7 +483,11 @@ impl State {
             .filter(|_| self.readiness.is_none())
             .cloned()
         else {
-            self.message("Local recognizer unavailable; typed commands still work.");
+            self.error(if self.readiness.is_some() {
+                "Moonshine is loading. Wait for the ready message and start again."
+            } else {
+                "Local speech recognition unavailable. Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory and relaunch."
+            });
             return;
         };
         // SAFETY: Use only Apple's static audio media type. The permission callback has no UI references.
@@ -448,18 +496,22 @@ impl State {
                 return;
             };
             match AVCaptureDevice::authorizationStatusForMediaType(audio) {
-                AVAuthorizationStatus::Authorized => {}
+                AVAuthorizationStatus::Authorized => {
+                    if self.call.is_some() {
+                        log_error("Microphone permission granted.");
+                    }
+                }
                 AVAuthorizationStatus::NotDetermined => {
                     let callback = RcBlock::new(|_| {});
                     AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &callback);
-                    self.message(
-                        "Grant microphone access, then press the microphone control again.",
+                    self.error(
+                        "Microphone permission requested. Allow access, then start the call again.",
                     );
                     return;
                 }
                 _ => {
-                    self.message(
-                        "Microphone denied. Enable it in System Settings or type a command.",
+                    self.error(
+                        "Microphone denied or restricted. Enable access for Piplo or its terminal in System Settings → Privacy & Security → Microphone.",
                     );
                     return;
                 }
@@ -492,7 +544,7 @@ impl State {
         } else {
             "MIC ON · Push to talk"
         }));
-        self.message("Listening locally");
+        self.message("Microphone authorized. Listening locally.");
         std::thread::spawn(move || capture(shared, decoder, listening, call, voice));
     }
 
@@ -595,6 +647,10 @@ impl State {
     }
 
     fn committed(&mut self, id: u64, text: &str, at: Instant) {
+        if self.call.is_some() {
+            eprintln!("Call: heard {text:?}");
+            eprintln!("Call: intent {:?}", piplo_speech::parse(text));
+        }
         let now = Instant::now();
         match self.call.as_mut().map(|call| call.reply(id, text, now)) {
             Some(Reply::Ignore) => {}
@@ -692,12 +748,15 @@ impl State {
                         "Local Moonshine ready. Hold to talk or type."
                     });
                 }
-                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(Err(error)) => {
                     self.readiness = None;
                     self.decoder = None;
-                    self.message(
-                        "Moonshine weights unavailable or invalid. Typed commands still work.",
-                    );
+                    self.error(&format!("Moonshine could not load: {error}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.readiness = None;
+                    self.decoder = None;
+                    self.error("Moonshine model worker exited before loading.");
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -720,7 +779,7 @@ impl State {
             }
             if let Some(error) = shared.error.lock().expect("capture error").take() {
                 self.stop();
-                self.message(&error);
+                self.error(&error);
             } else {
                 if shared.closed.load(Ordering::Acquire) {
                     self.indicator.setStringValue(&ns("Microphone off"));
@@ -736,8 +795,10 @@ impl State {
                     } else {
                         "MIC ON"
                     };
+                    let rms = f32::from_bits(shared.rms.load(Ordering::Acquire));
+                    let db = 20. * rms.max(0.0001).log10();
                     self.indicator
-                        .setStringValue(&ns(&format!("{mode}  {wave}")));
+                        .setStringValue(&ns(&format!("{mode}  {wave}  {db:.0} dBFS")));
                 }
                 if let Some((id, text)) = shared.partial.lock().expect("partial reply").take()
                     && id == onset
@@ -1088,6 +1149,9 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
                 let (decoder, readiness) = decode(PathBuf::from(dir));
                 (Some(decoder), Some(readiness))
             });
+        if call_idle.is_some() && decoder.is_none() {
+            log_error("Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory.");
+        }
         let state = State {
             window: window.clone(),
             field: field.clone(),
@@ -1221,8 +1285,110 @@ pub(crate) fn run_voice_fixture(model_root: Option<PathBuf>, call_idle: Option<D
     })
 }
 
+pub(crate) fn mic_check(seconds: u64) -> Result<(), String> {
+    let dir = std::env::var_os("PIPLO_MOONSHINE_DIR")
+        .ok_or("Set PIPLO_MOONSHINE_DIR to the Moonshine Tiny model directory.")?;
+    let (decoder, ready) = decode(PathBuf::from(dir));
+    ready
+        .recv()
+        .map_err(|_| "Moonshine model worker exited.")??;
+    // SAFETY: The media type is an Apple constant; the asynchronous block owns its sender.
+    unsafe {
+        let audio = AVMediaTypeAudio.ok_or("macOS audio media type unavailable.")?;
+        match AVCaptureDevice::authorizationStatusForMediaType(audio) {
+            AVAuthorizationStatus::Authorized => {}
+            AVAuthorizationStatus::NotDetermined => {
+                println!("Microphone permission requested; allow access in the macOS prompt.");
+                let (tx, rx) = mpsc::sync_channel(1);
+                let callback = RcBlock::new(move |granted| {
+                    let _ = tx.try_send(granted);
+                });
+                AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &callback);
+                if !rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(
+                        |_| "Microphone prompt timed out. Check Privacy & Security → Microphone.",
+                    )?
+                    .as_bool()
+                {
+                    return Err("Microphone permission denied.".into());
+                }
+            }
+            _ => {
+                return Err(
+                    "Microphone denied or restricted. Check Privacy & Security → Microphone."
+                        .into(),
+                );
+            }
+        }
+    }
+    let (io, drain) = match VoiceIo::start() {
+        Ok((io, drain)) => (Some(io), Some(drain)),
+        Err(error) => {
+            eprintln!("Mic check: voice processing unavailable: {error}; using ordinary input.");
+            (None, None)
+        }
+    };
+    println!(
+        "Microphone authorized. Input: {}. Speak now for {seconds} seconds.",
+        if io.is_some() {
+            "voice processing"
+        } else {
+            "ordinary capture"
+        }
+    );
+    let shared = Arc::new(CaptureState {
+        diagnostic: true,
+        ..Default::default()
+    });
+    let input = Arc::clone(&shared);
+    let jobs = Arc::clone(&decoder);
+    let worker = std::thread::spawn(move || capture(input, jobs, true, true, drain));
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut next = Instant::now();
+    while Instant::now() < deadline && !shared.closed.load(Ordering::Acquire) {
+        if io.as_ref().is_some_and(|io| !io.healthy()) {
+            shared.signal.store(STOP, Ordering::Release);
+            let _ = worker.join();
+            return Err("Voice processing disconnected or changed.".into());
+        }
+        if Instant::now() >= next {
+            let rms = f32::from_bits(shared.rms.load(Ordering::Acquire));
+            let samples = shared.samples.load(Ordering::Acquire);
+            println!(
+                "RMS {rms:.5} ({:.1} dBFS); samples={samples}",
+                20. * rms.max(0.0001).log10()
+            );
+            next = Instant::now() + Duration::from_millis(250);
+        }
+        if let Some((_, _, text)) = shared.committed.lock().expect("committed reply").take() {
+            println!("Heard: {text:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = shared
+        .signal
+        .compare_exchange(LIVE, FINISH, Ordering::AcqRel, Ordering::Acquire);
+    worker.join().map_err(|_| "Microphone worker panicked.")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&shared) > 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some((_, _, text)) = shared.committed.lock().expect("committed reply").take() {
+        println!("Heard: {text:?}");
+    }
+    if let Some(error) = shared.error.lock().expect("capture error").take() {
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn ns(text: &str) -> Retained<NSString> {
     NSString::from_str(text)
+}
+
+fn log_error(message: &str) {
+    eprintln!("Call: {message}");
 }
 fn rect(w: f64, h: f64) -> NSRect {
     at(0., 0., w, h)

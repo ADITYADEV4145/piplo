@@ -42,6 +42,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 pub(super) use report_demo::run_report_demo;
+pub(super) use voice_fixture::mic_check;
 pub(super) use voice_fixture::run_voice_fixture;
 
 fn fixture_process_identity() -> (i32, u64) {

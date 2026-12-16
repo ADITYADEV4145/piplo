@@ -17,6 +17,22 @@ fn main() -> std::process::ExitCode {
             }
         }
         Some("--guide-fixture") => piplo_macos::run_fixture().into(),
+        Some("--mic-check") => {
+            let seconds = args
+                .next()
+                .map_or(Some(10), |value| value.parse::<u64>().ok())
+                .filter(|value| (1..=120).contains(value) && args.next().is_none());
+            match seconds
+                .ok_or("Usage: piplo-desktop --mic-check [1..=120 seconds]".to_owned())
+                .and_then(piplo_macos::mic_check)
+            {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Mic check: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         Some("--report-demo") => match (args.next(), args.next()) {
             (Some(output), None) => {
                 piplo_macos::run_report_demo(std::path::Path::new(&output)).into()

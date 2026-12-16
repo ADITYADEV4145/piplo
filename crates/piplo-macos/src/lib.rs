@@ -44,6 +44,11 @@ pub fn run_call(model_root: Option<std::path::PathBuf>, idle: std::time::Duratio
 }
 
 #[cfg(target_os = "macos")]
+pub fn mic_check(seconds: u64) -> Result<(), String> {
+    native::mic_check(seconds)
+}
+
+#[cfg(target_os = "macos")]
 pub fn run_report_demo(output: &std::path::Path) -> u8 {
     native::run_report_demo(output)
 }
