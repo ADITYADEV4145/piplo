@@ -26,11 +26,8 @@ impl Credentials for Keychain {
                 Provider::OpenAi => "openai",
                 Provider::LunaFixture => return Err(Error::CredentialUnavailable),
             };
-            return security_framework::passwords::get_generic_password(
-                "org.piplo.inference",
-                account,
-            )
-            .map_err(|_| Error::CredentialUnavailable);
+            security_framework::passwords::get_generic_password("org.piplo.inference", account)
+                .map_err(|_| Error::CredentialUnavailable)
         }
         #[cfg(not(target_os = "macos"))]
         {
