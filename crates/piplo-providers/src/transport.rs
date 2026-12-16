@@ -3,12 +3,13 @@ use crate::{
     protocol::{self, Reply},
 };
 use piplo_models::{Budget, ModelError};
+use reqwest::header::HeaderValue;
 use std::{
-    io::BufReader,
-    sync::Arc,
+    future::Future,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
-use ureq::{http::HeaderValue, tls::TlsConfig};
+use tokio::{runtime::Runtime, sync::watch};
 
 pub trait Credentials {
     fn key(&self, provider: Provider) -> Result<Vec<u8>, Error>;
@@ -38,34 +39,9 @@ impl Credentials for Keychain {
     }
 }
 
+#[derive(Default)]
 pub struct Transport {
-    agent: ureq::Agent,
-}
-
-impl Default for Transport {
-    #[allow(
-        deprecated,
-        reason = "ring provides portable TLS without a native AWS-LC build"
-    )]
-    fn default() -> Self {
-        let config = ureq::Agent::config_builder()
-            .https_only(true)
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(25)))
-            .tls_config(
-                TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .build(),
-            )
-            .build();
-        Self {
-            agent: config.into(),
-        }
-    }
+    engine: OnceLock<Result<(Runtime, reqwest::Client), Error>>,
 }
 
 pub(crate) fn check(budget: &Budget) -> Result<(), Error> {
@@ -82,6 +58,7 @@ impl Transport {
         key: &[u8],
         body: &[u8],
         budget: &Budget,
+        abort: watch::Receiver<bool>,
     ) -> Result<Reply, Error> {
         check(budget)?;
         let key = std::str::from_utf8(key).map_err(|_| Error::CredentialUnavailable)?;
@@ -91,35 +68,63 @@ impl Transport {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| Error::CredentialUnavailable)?;
         authorization.set_sensitive(true);
+        let (runtime, client) = self
+            .engine
+            .get_or_init(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Error::Unavailable)?;
+                let client = reqwest::Client::builder()
+                    .https_only(true)
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .map_err(|_| Error::Unavailable)?;
+                Ok((runtime, client))
+            })
+            .as_ref()
+            .map_err(|error| *error)?;
         let remaining = budget.deadline.saturating_duration_since(Instant::now());
-        let response = self
-            .agent
+        let request = client
             .post(provider.destination())
             .header("authorization", authorization)
             .header("content-type", "application/json")
-            .header("accept-encoding", "identity")
-            .config()
-            .timeout_global(Some(remaining.min(Duration::from_secs(25))))
-            .build()
-            .send(body)
-            .map_err(|err| match err {
-                ureq::Error::Timeout(_) => Error::Deadline,
-                _ => Error::Unavailable,
-            })?;
+            .body(body.to_vec());
+        let body = runtime.block_on(abortable(abort, remaining, read_response(request)))?;
         check(budget)?;
-        check_status(response.status().as_u16())?;
-        let reader = BufReader::new(
-            response
-                .into_body()
-                .into_with_config()
-                .limit(256 * 1024)
-                .reader(),
-        );
         match provider {
-            Provider::Jev => protocol::jev(reader),
-            Provider::OpenAi => protocol::openai(reader, || check(budget)),
+            Provider::Jev => protocol::jev(body.as_slice()),
+            Provider::OpenAi => protocol::openai(body.as_slice(), || check(budget)),
         }
     }
+}
+
+async fn abortable<T>(
+    mut abort: watch::Receiver<bool>,
+    remaining: Duration,
+    request: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::select! {
+        biased;
+        _ = abort.wait_for(|stopped| *stopped) => Err(Error::Canceled),
+        result = tokio::time::timeout(remaining, request) => result.map_err(|_| Error::Deadline)?,
+    }
+}
+
+async fn read_response(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Error> {
+    let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
+    check_status(response.status().as_u16())?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Truncated)? {
+        if bytes.len().saturating_add(chunk.len()) > 256 * 1024 {
+            return Err(Error::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn check_status(status: u16) -> Result<(), Error> {
@@ -133,6 +138,47 @@ fn check_status(status: u16) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn cancellation_closes_active_http_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, abort) = watch::channel(false);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                .unwrap();
+            stop.send_replace(true);
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            runtime.block_on(abortable(
+                abort,
+                Duration::from_secs(5),
+                read_response(client.get(url))
+            )),
+            Err(Error::Canceled)
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn status_errors_are_classified_without_provider_bodies() {

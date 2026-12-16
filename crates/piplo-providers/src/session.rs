@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 const JEV: Rate = Rate {
     dated: "2026-12-16",
@@ -64,6 +65,7 @@ impl From<BudgetError> for RequestError {
 
 struct Generation {
     cancel: Cancellation,
+    abort: watch::Sender<bool>,
     in_flight: bool,
 }
 
@@ -145,7 +147,9 @@ impl Session {
 
     fn invalidate(state: &mut State) {
         if let Some(generation) = state.generation.take() {
-            lock(&generation).cancel.stop();
+            let generation = lock(&generation);
+            generation.cancel.stop();
+            generation.abort.send_replace(true);
         }
     }
 
@@ -175,6 +179,7 @@ impl Session {
             .get_or_insert_with(|| {
                 Arc::new(Mutex::new(Generation {
                     cancel: Cancellation::default(),
+                    abort: watch::channel(false).0,
                     in_flight: false,
                 }))
             })
@@ -231,9 +236,9 @@ impl<C: Credentials> Client<C> {
             task,
             caps,
             timeout,
-            |provider, wire, budget| {
+            |provider, wire, budget, abort| {
                 let key = self.credentials.key(provider)?;
-                self.transport.send(provider, &key, wire, budget)
+                self.transport.send(provider, &key, wire, budget, abort)
             },
         )
     }
@@ -257,7 +262,7 @@ impl<C: Credentials> Client<C> {
             task,
             caps,
             Duration::from_secs(1),
-            |provider, _, budget| match provider {
+            |provider, _, budget, _| match provider {
                 Provider::Jev => crate::protocol::jev(response),
                 Provider::OpenAi => crate::protocol::openai(response, || check(budget)),
             },
@@ -271,9 +276,9 @@ impl<C: Credentials> Client<C> {
         task: u64,
         caps: Caps,
         timeout: Duration,
-        send: impl FnOnce(Provider, &[u8], &Budget) -> Result<Reply, Error>,
+        send: impl FnOnce(Provider, &[u8], &Budget, watch::Receiver<bool>) -> Result<Reply, Error>,
     ) -> Result<Decision, RequestError> {
-        let budget = {
+        let (budget, abort) = {
             let mut generation = lock(&preview.generation);
             let budget = Budget {
                 deadline: Instant::now() + timeout.min(Duration::from_secs(25)),
@@ -284,14 +289,14 @@ impl<C: Credentials> Client<C> {
                 return Err(RequestError::Busy);
             }
             generation.in_flight = true;
-            budget
+            (budget, generation.abort.subscribe())
         };
         let _flight = Flight(preview.generation.clone());
         let (rate, ceiling) = preview.pricing();
         let mut reservation = self.ledger.reserve(day, task, Some(rate), ceiling, caps)?;
         check(&budget)?;
         reservation.mark_sent();
-        let reply = send(preview.provider, &preview.wire, &budget);
+        let reply = send(preview.provider, &preview.wire, &budget, abort);
         match reply {
             Ok(reply) => {
                 if let Some(credits) = reply.credits.filter(|_| preview.provider == Provider::Jev) {
@@ -361,7 +366,7 @@ mod tests {
         let ledger = Ledger::default();
         let client = Client::new(crate::Keychain, ledger.clone());
         assert_eq!(
-            client.call_with(preview, 1, 1, CAPS, TIMEOUT, |_, _, _| panic!(
+            client.call_with(preview, 1, 1, CAPS, TIMEOUT, |_, _, _, _| panic!(
                 "transport called"
             )),
             Err(Error::Canceled.into())
@@ -383,7 +388,7 @@ mod tests {
         let gate = Barrier::new(2);
         std::thread::scope(|scope| {
             let request = scope.spawn(|| {
-                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _| {
+                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _, _| {
                     admitted.fetch_add(1, Ordering::Relaxed);
                     gate.wait();
                     gate.wait();
@@ -396,7 +401,7 @@ mod tests {
             });
             gate.wait();
             assert_eq!(
-                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _| panic!(
+                client.call_with(preview(), 1, 1, CAPS, TIMEOUT, |_, _, _, _| panic!(
                     "duplicate sent"
                 )),
                 Err(RequestError::Busy)
