@@ -90,6 +90,60 @@ pub(super) fn trusted(prompt: bool) -> bool {
     }
 }
 
+pub(super) struct ChangeWatch(Arc<AtomicBool>);
+
+impl ChangeWatch {
+    pub(super) fn start(window: Window, wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let canceled = Arc::new(AtomicBool::new(false));
+        let worker_canceled = Arc::clone(&canceled);
+        thread::Builder::new()
+            .name("piplo-fixture-ax-notifications".into())
+            .spawn(move || watch_changes(window, &worker_canceled, wake))?;
+        Ok(Self(canceled))
+    }
+}
+
+impl Drop for ChangeWatch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn watch_changes(window: Window, canceled: &AtomicBool, wake: impl Fn()) {
+    if !trusted(false) {
+        return;
+    }
+    // SAFETY: This observer only attaches to the current process's own fixture.
+    let app = unsafe { AXUIElement::new_application(window.pid) };
+    // SAFETY: Bound IPC to the same short timeout as the Guide worker.
+    if unsafe { app.set_messaging_timeout(0.035) } != AXError::Success {
+        return;
+    }
+    let Some(target) =
+        attribute(&app, "AXFocusedWindow").and_then(|v| v.downcast::<AXUIElement>().ok())
+    else {
+        return;
+    };
+    if bounds(&target).and_then(|bounds| window_id(window.pid, bounds)) != Some(window.id) {
+        return;
+    }
+    let dirty = Cell::new(false);
+    let Some(observer) = attach(window.pid, &app, &target, &dirty) else {
+        return;
+    };
+    while !canceled.load(Ordering::Acquire) {
+        // SAFETY: This named mode is immutable and valid for the life of the process.
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, STEP.as_secs_f64(), false);
+        if dirty.replace(false) && !canceled.load(Ordering::Acquire) {
+            if !trusted(false) {
+                break;
+            }
+            wake();
+        }
+    }
+    drop(observer);
+}
+
 fn read(selection: Selection, canceled: &AtomicBool, reply: &Mutex<Option<Reply>>) {
     let publish = |value| {
         if !canceled.load(Ordering::Relaxed)

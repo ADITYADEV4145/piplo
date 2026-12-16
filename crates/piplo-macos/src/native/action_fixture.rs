@@ -1,10 +1,13 @@
+use super::ax::ChangeWatch;
+use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent,
-    NSEventModifierFlags, NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView,
-    NSWindow, NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSEvent, NSEventModifierFlags,
+    NSEventType, NSRunningApplication, NSScrollView, NSTextField, NSView, NSWindow,
+    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -18,12 +21,23 @@ use piplo_actions::{
 use piplo_perception::{Scope, Window};
 use piplo_policy::{Denial, Progress, Session, Staged};
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const REQUEST: &str = "Filter reports to December and open the latest draft";
 const TRIALS: usize = 30;
 const NOTE: &str = "Review December reports";
 const PAGE_OFFSET: f64 = 20.;
+thread_local! {
+    static FIXTURE_CONTROLLER: RefCell<Option<Weak<Controller>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Wake {
+    Accessibility,
+    Poll,
+}
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -526,7 +540,7 @@ define_class!(
         }
 
         #[unsafe(method(poll:))]
-        fn poll(&self, _: &NSTimer) { self.observe(); }
+        fn poll(&self, _: &NSTimer) { self.observe(Wake::Poll); }
 
         #[unsafe(method(scriptTick:))]
         fn script_tick(&self, _: &NSTimer) { self.run_script_step(); }
@@ -594,7 +608,7 @@ impl Controller {
                 // SAFETY: The registered selector accepts this main-thread timer.
                 let timer = unsafe {
                     NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                        0.05,
+                        0.1,
                         self,
                         sel!(poll:),
                         None,
@@ -605,12 +619,21 @@ impl Controller {
                     NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
                 }
                 state.timer = Some(timer);
+                let window = state.fixture.window.clone();
+                drop(owner);
+                // SAFETY: This owned AppKit window posts a layout change to accessibility clients.
+                unsafe {
+                    NSAccessibilityPostNotification(
+                        &window,
+                        NSAccessibilityLayoutChangedNotification,
+                    )
+                };
             }
             Err(reason) => state.fail(reason),
         }
     }
 
-    fn observe(&self) {
+    fn observe(&self, wake: Wake) {
         let mut owner = self.ivars().borrow_mut();
         let state = &mut *owner;
         let Some(session) = state.session.as_mut() else {
@@ -632,7 +655,7 @@ impl Controller {
                     script.readbacks.push(at.elapsed().as_nanos());
                 }
                 println!(
-                    "fixture_verified receipt={} purpose={:?} stopped={stopped}",
+                    "fixture_verified receipt={} purpose={:?} stopped={stopped} wake={wake:?}",
                     receipt.serial, receipt.purpose
                 );
                 if stopped {
@@ -968,10 +991,36 @@ pub(crate) fn run_action_fixture(scripted: bool) -> u8 {
         window.setInitialFirstResponder(Some(&field));
         window.makeKeyAndOrderFront(None);
         app.activate();
+        FIXTURE_CONTROLLER.with(|slot| slot.replace(Some(Weak::new(&controller))));
+        let window_id = controller
+            .ivars()
+            .borrow()
+            .fixture
+            .read_state()
+            .scope
+            .window;
+        let queued = Arc::new(AtomicBool::new(false));
+        let observer = ChangeWatch::start(window_id, move || {
+            if queued.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let queued = Arc::clone(&queued);
+            DispatchQueue::main().exec_async(move || {
+                queued.store(false, Ordering::Release);
+                let controller =
+                    FIXTURE_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Weak::load));
+                if let Some(controller) = controller {
+                    controller.observe(Wake::Accessibility);
+                }
+            });
+        })
+        .ok();
         if scripted {
             controller.schedule_script(0.3);
         }
         app.run();
+        drop(observer);
+        FIXTURE_CONTROLLER.with(|slot| slot.replace(None));
         unsafe {
             global.removeObserver(&controller);
             workspace.removeObserver(&controller);
