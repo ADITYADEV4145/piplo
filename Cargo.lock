@@ -212,6 +212,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "piplo-actions"
+version = "0.1.0"
+dependencies = [
+ "piplo-perception",
+]
+
+[[package]]
 name = "piplo-cli"
 version = "0.1.0"
 dependencies = [

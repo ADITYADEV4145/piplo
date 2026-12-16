@@ -2,6 +2,7 @@
 members = [
     "apps/piplo-cli",
     "apps/piplo-desktop",
+    "crates/piplo-actions",
     "crates/piplo-core",
     "crates/piplo-fixtures",
     "crates/piplo-macos",
